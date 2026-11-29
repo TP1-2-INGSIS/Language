@@ -1,302 +1,219 @@
 # Language Service · Especificación
 
-> Snippet Searcher · Paso 1 (microservicios + HTTP naive)
-> Diagrama: `../01-microservicios-http.excalidraw`
+Servicio que concentra todo lo que depende del lenguaje de programación de un snippet: validar, formatear, lintear, ejecutar y testear. Hoy soporta **PrintScript** (1.0 y 1.1), pero el diseño permite sumar otros lenguajes sin tocar el resto del sistema. Stack: Kotlin, Spring Boot 4, JVM 21, Gradle Kotlin DSL. Escucha en el puerto **8080** (`EXPOSE 8080` en el Dockerfile). La visión general, los comandos y las herramientas de calidad están en `README.md`; este documento es la referencia de contrato y comportamiento.
 
-## 1. Contexto
+## 1. Contexto y responsabilidad
 
 ```
-UI ──HTTP──▶ Snippet Service ──HTTP──▶ Language Service   ◀── este documento
-                     │
-                     └──HTTP──▶ Permission Service
+UI ──▶ Snippets ──HTTP / WS──▶ Language
+          │  ▲                    ▲
+          │  └─ resultados ◀── Redis Streams (tasks:printscript → tasks:results)
+          └──▶ Permissions
 ```
 
-Snippet Searcher es una plataforma web para guardar, compartir, validar, formatear, lintear, ejecutar y testear snippets de código. Hoy solo soporta **PrintScript**, pero debe poder sumar otros lenguajes sin tocar el resto del sistema.
+Snippets es el **único cliente**. Language:
 
-**Language Service** concentra todo lo que depende del lenguaje. Los demás servicios no conocen PrintScript: solo le hablan a este servicio con el id del lenguaje.
+- No guarda nada: sin base de datos ni estado entre requests.
+- No conoce usuarios, snippets ni permisos, y no valida identidad (solo es alcanzable por la red interna).
+- No decide qué reglas usar: las recibe en cada request o tarea.
+- No guarda tests: recibe de a uno por request.
 
-## 2. Responsabilidad
+## 2. Arquitectura
 
-**Hace**
-- Exponer qué lenguajes y versiones soporta.
-- Validar sintaxis y semántica de un código fuente → errores con regla, línea y columna.
-- Formatear un código fuente con un set de reglas.
-- Lintear un código fuente con un set de reglas.
-- Ejecutar un código fuente con una lista de inputs y devolver los outputs.
-- Correr un test: ejecutar con inputs y verificar (assert) los outputs contra los esperados.
+Capas (`ingsis.language`):
 
-**No hace**
-- No guarda nada: **sin base de datos, sin estado entre requests**.
-- No conoce usuarios, snippets ni permisos. No valida identidad: lo llama solo Snippet Service.
-- No decide qué reglas usar: las recibe en cada request.
-- No guarda tests: los recibe de a uno en cada request (los guarda Snippet Service).
-
-## 3. User stories que soporta (indirectamente, vía Snippet Service)
-
-| US | Uso |
+| Paquete | Contenido |
 |---|---|
-| 1–4 crear/actualizar snippet | `validate` |
-| 5, 14, 15 validez según linteo | `lint` |
-| 11, 12, 13 formateo / descarga formateada | `format` |
-| 9, 16 correr tests | `test` |
-| 10 ejecución (base para la versión interactiva) | `execute` |
+| `resources` | Capa HTTP: `LanguageResource` (endpoints), `GlobalExceptionHandler` (JSON malformado -> 400), `ResponseMapper` (`DomainError` -> HTTP), `dtos`. |
+| `websocket` | `ExecutionSocketConfig` y `ExecutionWebSocketHandler` (`/languages/{lang}/run`). |
+| `services` | `LanguageService` (fachada), `ExecutionService`, `TestingService`, `LanguageRegistry`. |
+| `worker` | `RedisTaskWorker` (consumidor de Redis Streams), `TaskProcessor`, `events/` (`TaskEvent`, `TaskResultEvent`, `TaskType`, `TaskStatus`). |
+| `domain/engine` | Contratos Kotlin puros: `LanguageEngine`, `CodeValidator`, `CodeFormatter`, `CodeLinter`, `CodeExecutor`, `InteractiveExecutor`. Implementación en `printscript/` (`PrintScriptEngine`, `PrintScriptRunner`, `CncPrintScriptRunner`, `RuleConfigMapper`). |
+| `domain/model` | `Language`, `Diagnostic` y `ValidationReport` (ambos en `ValidationReport.kt`), `ExecutionReport`, `TestReport`, `ExecutionIO`, `DomainError`, `LanguageResult`, `InvalidRulesException`. |
+| `config` | `EngineConfig` (beans de los motores, lee `engine.properties`), `WebModeEnvironmentPostProcessor` (en `APP_MODE=web` desactiva el health check de Redis). |
 
-## 4. Diseño interno: interfaz `Language`
+Decisiones clave:
 
-El servicio es multi-lenguaje. Cada lenguaje es una implementación de esta interfaz, y un registro resuelve cuál usar según el `{lang}` del path.
+- **Capacidades por interfaz.** Un motor implementa `LanguageEngine` (`name`, `versions`, `engineVersion`) más las capacidades que soporta (`CodeValidator`, `CodeFormatter`, `CodeLinter`, `CodeExecutor`, `InteractiveExecutor`). `LanguageRegistry` recibe todos los `LanguageEngine` (beans de Spring), busca por nombre sin distinguir mayúsculas, verifica la versión y hace el cast a la capacidad pedida; si falta devuelve `CAPABILITY_NOT_SUPPORTED`.
+- **Errores como valores.** Los servicios devuelven `LanguageResult<T>` (`Success` / `Failure(DomainError)`). `DomainError` es sellado: `LanguageNotFound`, `UnsupportedVersion`, `CapabilityNotSupported`, `InvalidSource`, `InvalidRules`.
+- **El test es orquestación.** `TestingService` ejecuta por `ExecutionService` y pasa si no hubo error y `outputs == expectedOutputs` (mismos elementos, mismo orden).
+- **Mismo código para REST y worker.** `TaskProcessor` usa los mismos servicios que los controllers.
 
-```kotlin
-interface Language {
-    /** id usado en la URL, en minúsculas. Ej: "printscript" */
-    val id: String
+## 3. API HTTP
 
-    /** Versiones soportadas. Ej: ["1.0", "1.1"] */
-    fun versions(): List<String>
+JSON UTF-8; los POST exigen `Content-Type: application/json`. `{lang}` es el id del lenguaje (`printscript`), `version` la versión (`"1.0"` o `"1.1"`). Un body ilegible o sin `version` da `400 BAD_REQUEST`.
 
-    /** Lista vacía = código válido. */
-    fun validate(src: String, version: String): List<SourceError>
+Formato de error:
 
-    /** rules = JSON de configuración propio del lenguaje (opaco para el resto del sistema). */
-    fun format(src: String, version: String, rules: String): String
-
-    fun lint(src: String, version: String, rules: String): List<SourceError>
-
-    fun execute(src: String, version: String, inputs: List<String>): ExecutionResult
-
-    /** Assert: ejecuta y compara outputs. Implementación por defecto sobre execute;
-     *  un lenguaje la puede sobreescribir si necesita otra semántica de comparación. */
-    fun test(src: String, version: String, inputs: List<String>, expectedOutputs: List<String>): TestResult {
-        val result = execute(src, version, inputs)
-        val passed = result.error == null && result.outputs == expectedOutputs
-        return TestResult(passed, expectedOutputs, result.outputs, result.error)
-    }
-}
-
-data class SourceError(val rule: String, val message: String, val line: Int, val column: Int)
-
-data class ExecutionResult(val outputs: List<String>, val error: SourceError?)
-
-data class TestResult(
-    val passed: Boolean,
-    val expectedOutputs: List<String>,
-    val actualOutputs: List<String>,
-    val error: SourceError?,
-)
-
-class LanguageRegistry(languages: List<Language>) {
-    fun get(id: String): Language?       // null → 404 LANGUAGE_NOT_FOUND
-    fun all(): List<Language>
-}
+```json
+{ "error": "CODE", "message": "texto", "details": [], "diagnostics": [ { "rule": "...", "message": "...", "line": 1, "column": 1 } ] }
 ```
 
-Para agregar un lenguaje nuevo: implementar `Language` y registrarlo (p. ej. como bean de Spring). Los controllers no cambian.
-
-### 4.1 Implementación PrintScript (`PrintScriptLanguage`)
-
-Adapter sobre `LanguageFacade` del proyecto `PrintScript/` (módulo `:printscript`, contrato en `PrintScript/language/src/main/kotlin/cnc/language/Language.kt`).
-
-| `Language` | `LanguageFacade` |
-|---|---|
-| `versions()` | versiones de `PrintScriptVersion` (1.0, 1.1) |
-| `validate` | `validate(code)` → mapear `Failure` a `SourceError` |
-| `format` | `format(code, configJson = rules)` |
-| `lint` | `lint(code, configJson = rules)` → mapear cada `String` a `SourceError` |
-| `execute` | `execute(code, InterpreterIO(input = …, output = …, envProvider = …))` |
-| `test` | no hace falta implementarlo: usa la implementación por defecto de `Language` sobre `execute` |
-
-Para `execute`, armar el `InterpreterIO` así:
-- `input`: devuelve los `inputs` **en orden**. Si se piden más inputs que los provistos → cortar la ejecución con error `INPUTS_EXHAUSTED`.
-- `output`: agrega cada `println` a la lista `outputs`, en orden.
-- `envProvider`: devuelve `null` siempre. Nunca exponer las variables de entorno del servidor.
-
-**A verificar antes de implementar:** `Failure` hoy tiene `msg` y `type`. La US 1/2 exige **regla + línea + columna**. Si `Failure` no trae la posición, hay que extender el resultado en PrintScript (o parsearla del mensaje como solución temporal). Lo mismo para la salida de `lint`, que hoy es `List<String>`.
-
-## 5. API expuesta
-
-Convenciones:
-- JSON UTF-8. Puerto por defecto **8082**.
-- `{lang}` = id del lenguaje (`printscript`). `version` = versión del lenguaje (`"1.1"`).
-- Errores con el formato común:
-  ```json
-  { "error": "CODE", "message": "texto legible", "details": [] }
-  ```
-
-| Código HTTP | `error` | Cuándo |
+| HTTP | `error` | Cuándo |
 |---|---|---|
-| 400 | `BAD_REQUEST` | body mal formado / faltan campos |
-| 400 | `UNSUPPORTED_VERSION` | `version` no está en `versions()` |
-| 400 | `INVALID_RULES` | el JSON de `rules` no es válido para el lenguaje |
-| 404 | `LANGUAGE_NOT_FOUND` | `{lang}` no registrado |
-| 422 | `INVALID_SOURCE` | `format`/`lint` sobre código que no parsea (`details` = `SourceError[]`) |
+| 400 | `BAD_REQUEST` | Body mal formado o falta `version`. |
+| 400 | `UNSUPPORTED_VERSION` | La versión no está en `versions` del motor. |
+| 400 | `INVALID_RULES` | `rules` no es JSON válido o no es un objeto. |
+| 404 | `LANGUAGE_NOT_FOUND` | `{lang}` no registrado. |
+| 422 | `INVALID_SOURCE` | `format` sobre código que no valida; `diagnostics` trae los errores. |
+| 501 | `CAPABILITY_NOT_SUPPORTED` | El motor no implementa la operación. |
 
----
+Un diagnóstico es `{rule, message, line, column}`, con línea y columna desde 1.
 
 ### `GET /languages`
-Lista lenguajes y versiones.
 
-**200**
 ```json
-[ { "id": "printscript", "versions": ["1.0", "1.1"] } ]
+[ { "id": "printscript", "versions": ["1.0", "1.1"], "engineVersion": "1.6.1" } ]
 ```
-
----
 
 ### `POST /languages/{lang}/validate`
-**Request**
+
+Request `{ "content": "...", "version": "1.1" }`. Responde siempre 200:
+
 ```json
-{ "content": "let a: number = 5;\nprintln(a);", "version": "1.1" }
-```
-**200** — el resultado de validar siempre es 200, sea válido o no:
-```json
-{ "valid": false,
-  "errors": [ { "rule": "UNEXPECTED_TOKEN", "message": "Expected ';'", "line": 1, "column": 17 } ] }
-```
-```json
-{ "valid": true, "errors": [] }
+{ "valid": false, "errors": [ { "rule": "parser", "message": "...", "line": 1, "column": 17 } ] }
 ```
 
----
+`valid: true` con `errors: []` si el código es correcto. `rule` es `lexer`, `parser`, `semantic` o `runtime` (según el tipo de error de CNC).
 
 ### `POST /languages/{lang}/format`
-**Request**
-```json
-{ "content": "let a:number=5;", "version": "1.1", "rules": { "spaceBeforeColon": true } }
-```
-`rules` es el JSON de configuración del formatter del lenguaje (para PrintScript, el mismo `configJson` que recibe `LanguageFacade.format`). Puede omitirse → defaults del lenguaje.
 
-**200**
-```json
-{ "formatted": "let a : number = 5;\n" }
-```
-**422** `INVALID_SOURCE` si el código no parsea: `format` valida primero y nunca devuelve el código sin cambios. El body trae `diagnostics: [{rule, message, line, column}]`.
-
----
+Request `{ "content": "...", "version": "1.1", "rules": { ... } }`. `rules` es opcional (sin él, o `null`, se usa `{}`). Primero valida: si el código no es válido responde `422 INVALID_SOURCE` con los diagnósticos y nunca devuelve el código sin cambios. 200: `{ "formatted": "..." }`. Las keys aceptadas están en la sección 5.
 
 ### `POST /languages/{lang}/lint`
-**Request**
-```json
-{ "content": "let my_var: number = 5;", "version": "1.1", "rules": { "identifierFormat": "camel case" } }
-```
-**200**
-```json
-{ "violations": [ { "rule": "identifierFormat", "message": "my_var is not camel case", "line": 1, "column": 5 } ] }
-```
-Lista vacía = cumple las reglas. **422** `INVALID_SOURCE` si el código no es válido.
 
----
+Request igual a `format`. 200: `{ "violations": [ {rule, message, line, column} ] }` (lista vacía = cumple las reglas). Con código que no parsea no hay 422: responde 200 con un diagnóstico de `rule` `syntax`. Para el resto, `rule` es la key de la regla violada (`identifierFormat`, `mandatory-variable-or-literal-in-println`, `mandatory-variable-or-literal-in-readInput`).
 
 ### `POST /languages/{lang}/execute`
-**Request**
-```json
-{ "content": "let n: string = readInput(\"name\");\nprintln(n);", "version": "1.1", "inputs": ["Ana"] }
-```
-**200** — la ejecución siempre devuelve 200 y el error de runtime viene en el body:
+
+Request `{ "content": "...", "version": "1.1", "inputs": ["Ana"] }`. Siempre 200; el error de ejecución viaja en el body:
+
 ```json
 { "outputs": ["Ana"], "error": null }
+{ "outputs": [], "error": { "rule": "runtime", "message": "...", "line": 1, "column": 1 } }
 ```
-```json
-{ "outputs": [], "error": { "rule": "INPUTS_EXHAUSTED", "message": "Input requested but none left", "line": 1, "column": 17 } }
-```
-Códigos de `error.rule` reservados por el servicio: `INPUTS_EXHAUSTED`, `TIMEOUT`, `RUNTIME_ERROR`. Para un error de parseo se usa la regla que reporte el lenguaje.
 
-**Límite:** cortar la ejecución a los **5 s** (configurable) → `TIMEOUT`. Hace falta porque el código lo escriben los usuarios y puede tener loops.
-
----
-
-### `WS /languages/{lang}/run` (ejecución interactiva)
-WebSocket para correr un programa con `println` y `readInput` en vivo. Activo cuando la API web lo está (`APP_MODE=web` o `all`). Mensajes JSON de texto. Lo consume Snippets (relay para la UI), por la red interna: `ws://language-service:8080/languages/{lang}/run`.
-
-| Dirección | Mensaje | Cuándo |
-|---|---|---|
-| cliente → servidor | `{"type":"start","content":"…","version":"1.1","env":{"K":"V"}}` | Primer mensaje (`env` opcional) |
-| cliente → servidor | `{"type":"input","value":"…"}` | Respuesta a un `input-request` |
-| cliente → servidor | `{"type":"stop"}` | Cancela la ejecución |
-| servidor → cliente | `{"type":"output","value":"…"}` | En cada `println`, al momento |
-| servidor → cliente | `{"type":"input-request","prompt":"…"}` | En cada `readInput`; el programa queda bloqueado |
-| servidor → cliente | `{"type":"finished"}` | Fin normal; luego se cierra con 1000 |
-| servidor → cliente | `{"type":"error","message":"…","line":1,"column":1}` | Lenguaje/versión desconocidos, error de sintaxis o de runtime, timeout, `"busy"`; `line`/`column` solo si se conocen. Luego se cierra |
-
-* El código se valida antes de ejecutarse: un error de sintaxis o semántico produce `error` sin ningún `output`.
-* **Timeouts:** `EXECUTION_INPUT_TIMEOUT` segundos esperando un `input` (default 60) y 5 minutos de ejecución total (`EXECUTION_MAX_DURATION`, segundos, default 300). Al vencer se manda `error` y se cierra.
-* **Concurrencia:** cada sesión corre en su propio hilo de un pool acotado (`EXECUTION_MAX_SESSIONS`, default 8). Si está lleno: `error` con mensaje `busy` y cierre.
-* `stop` o la desconexión del cliente interrumpen el hilo de ejecución. Un programa que hace un loop sin I/O no se puede interrumpir, pero la sesión igual se cierra al vencer el límite total.
-
----
+- Los `inputs` se consumen en orden por cada `readInput`; si faltan, la ejecución termina con un error `runtime`. El prompt de `readInput` no se incluye en `outputs`.
+- `readEnv` lee de un mapa vacío (en REST no hay forma de pasar `env`), nunca del entorno del servidor.
+- Un error de lexer, parser o semántico se informa como `error` con esa `rule`.
+- CNC solo informa posición en algunos errores; si no la trae, el diagnóstico es `1:1`.
+- **No hay timeout en este endpoint** (ni en el worker): ejecuta en el hilo de la request y un `while(true)` lo bloquearía. Los límites de tiempo solo existen en el WebSocket (sección 4).
 
 ### `POST /languages/{lang}/test`
-Corre **un** test: ejecuta con `inputs` y compara contra `expectedOutputs`.
 
-**Request**
-```json
-{ "content": "let n: string = readInput(\"name\");\nprintln(\"Hola \" + n);", "version": "1.1",
-  "inputs": ["Ana"], "expectedOutputs": ["Hola Ana"] }
-```
-**200** — sea que pase o no:
+Request `{ "content", "version", "inputs", "expectedOutputs" }`. Siempre 200:
+
 ```json
 { "passed": false, "expectedOutputs": ["Hola Ana"], "actualOutputs": ["Hola  Ana"], "error": null }
 ```
-Semántica del assert (implementación por defecto):
-- Pasa si **no hubo error** y `actualOutputs` es **igual, elemento a elemento y en orden**, a `expectedOutputs` (misma cantidad).
-- Si hubo error (`TIMEOUT`, `INPUTS_EXHAUSTED`, runtime o parseo) → `passed: false`, con `error` completo y los outputs que se llegaron a imprimir.
-- Mismo límite de 5 s que `execute`.
 
-### Worker asíncrono (Redis Streams)
+`passed` es `true` solo si no hubo error y los outputs coinciden exactamente y en orden. Si hubo error, `passed: false` con `error` y los outputs que llegaron a imprimirse.
 
-Con `APP_MODE=worker` (o `all`) el servicio consume el stream `tasks:printscript` (grupo `language-workers`) y publica en `tasks:results`. Ambos mensajes llevan el JSON en el campo `data`.
+## 4. WebSocket `/languages/{lang}/run`
 
-- `TaskEvent`: `taskId`, `snippetId`, `type` (`VALIDATE` | `LINT` | `FORMAT` | `TEST` | `EXECUTE`), `language`, `version`, `content`, `rules` (JSON como string), `inputs`, `expectedOutputs`, `contentHash` (SHA-256 hex, opcional).
-- `TaskResultEvent`: `taskId`, `snippetId`, `type`, `contentHash` (eco), `attempts`, `status`, `success` (`status == OK`), `errors` (`{rule, message, line, column}`), `formattedContent`, `outputs`, `passed`, `errorMessage`.
-- `status`:
-  - `OK`: se procesó. LINT trae las violaciones en `errors` (vacío = compliant), FORMAT trae `formattedContent`, VALIDATE trae `errors` vacío, TEST/EXECUTE traen `outputs`/`passed`. EXECUTE/TEST: un error lexer, parser o semantic => `INVALID_SOURCE`; un error de runtime del programa => `OK` con `errors`. Ojo: CNC puede detectar errores semánticos en tiempo de ejecución y siempre los reporta en `1:1`, así que también pueden salir como `runtime`.
-  - `INVALID_SOURCE`: el código no parsea; `errors` trae los diagnósticos de sintaxis.
-  - `FAILED`: error no reintentable (lenguaje o versión no soportados, reglas inválidas), que se publica de inmediato, o intentos agotados. `errorMessage` dice el motivo.
-- Tolerancia a fallos:
-  - Al arrancar, y en cada vuelta, el worker procesa primero sus pendientes (`XREADGROUP` con id `0`) y después los nuevos (`>`).
-  - Cada `REDIS_CLAIM_IDLE_MS` reclama las entradas colgadas de consumers caídos (XPENDING + XCLAIM, el equivalente explícito de XAUTOCLAIM) y las procesa.
-  - El `XACK` va **después** de publicar el resultado. Si hay una excepción, la entrada queda pendiente y se reintenta.
-  - Al llegar a `REDIS_MAX_ATTEMPTS` entregas (contador de XPENDING) publica `FAILED` con la causa y hace el ACK: el mensaje venenoso se saltea.
-  - `tasks:results` se recorta con `MAXLEN ~ 10000`.
-  - Un mensaje con JSON legible pero tarea inválida (`type` desconocido, campo inválido) y con `taskId` publica `FAILED` con `errorMessage` antes del ACK. Si el payload no es JSON o no tiene `taskId`, se descarta con ACK.
-  - `REDIS_CLAIM_IDLE_MS` debe ser mayor que la duración de la tarea más larga: si no, una tarea viva puede reclamarse y procesarse dos veces (inocuo con consumidores idempotentes).
-  - Si el grupo o el stream se pierden (NOGROUP) o Redis estaba caído al arrancar, el loop recrea el grupo en su rama de error.
-- Variables de entorno: ver el README, sección "Variables del worker".
+Ejecución interactiva con `println` y `readInput` en vivo. Solo está registrado con `APP_MODE=web` o `all`. Lo consume Snippets (relay para la UI) por la red interna: `ws://language-service:8080/languages/{lang}/run`. Mensajes JSON de texto (máximo 1 MB).
 
-## 6. Servicios que consume
+| Dirección | Mensaje | Cuándo |
+|---|---|---|
+| cliente -> servidor | `{"type":"start","content":"...","version":"1.1","env":{"K":"V"}}` | Primer mensaje; `env` opcional (alimenta `readEnv`). |
+| cliente -> servidor | `{"type":"input","value":"..."}` | Respuesta a un `input-request` (se ignora si no se espera input). |
+| cliente -> servidor | `{"type":"stop"}` | Cancela y cierra la sesión (cierre normal). |
+| servidor -> cliente | `{"type":"output","value":"..."}` | En cada `println`. |
+| servidor -> cliente | `{"type":"input-request","prompt":"..."}` | En cada `readInput`; el programa queda bloqueado. |
+| servidor -> cliente | `{"type":"finished"}` | Fin normal; luego cierra con 1000. |
+| servidor -> cliente | `{"type":"error","message":"...","line":1,"column":1}` | Lenguaje o versión desconocidos, error de sintaxis o de runtime, timeout, `busy`; `line` y `column` solo si se conocen. Luego cierra. |
 
-Ninguno.
+Reglas y límites (ver tabla de variables en la sección 6):
 
-## 7. Quién lo consume
+- Antes de ejecutar valida el código: un error de sintaxis o semántico produce `error` sin ningún `output`.
+- Si no llega `start` en **10 s** (`ingsis.execution.start-timeout-seconds`, sin variable de entorno) se cierra con 1008. Un mensaje no JSON, de `type` desconocido o un segundo `start` también cierran con 1008.
+- Espera de `input`: **60 s** (`EXECUTION_INPUT_TIMEOUT`). Duración total: **300 s** (`EXECUTION_MAX_DURATION`). Al vencer se envía `error` y se cierra.
+- Concurrencia: pool acotado de **8** sesiones (`EXECUTION_MAX_SESSIONS`); si está lleno, `error` con mensaje `busy` y cierre 1011.
+- `stop` o la desconexión interrumpen el hilo. Un programa que hace un loop sin I/O no se puede interrumpir, pero la sesión igual se cierra al vencer el límite total.
 
-Solo **Snippet Service**, con estas llamadas:
+## 5. Mapeo de reglas (`RuleConfigMapper`)
 
-| Flujo de Snippet Service | Endpoint |
-|---|---|
-| crear / actualizar snippet | `validate` y después `lint` |
-| cambiar reglas de linteo | `lint` por cada snippet |
-| cambiar reglas de formato / descargar formateado | `format` |
-| correr test (de a uno; también los automáticos de la US 16) | `test` |
-| selector de lenguaje en la UI | `GET /languages` |
+Snippets envía `rules` como objeto JSON; `RuleConfigMapper` lo traduce a las keys de CNC. **Las keys desconocidas se ignoran**; si `rules` no es JSON o no es un objeto, `400 INVALID_RULES`. Un valor `null` equivale a no enviar la key.
 
-## 8. Requisitos no funcionales
+| Operación | Key | Tipo |
+|---|---|---|
+| lint | `identifierFormat` (alias `identifier_format`) | string: `"camel case"` o `"snake case"` |
+| lint | `mandatory-variable-or-literal-in-println` | boolean |
+| lint | `mandatory-variable-or-literal-in-readInput` | boolean |
+| format | `enforce-spacing-before-colon-in-declaration` | boolean |
+| format | `enforce-spacing-after-colon-in-declaration` | boolean |
+| format | `enforce-spacing-around-equals` | boolean |
+| format | `enforce-no-spacing-around-equals` | boolean |
+| format | `mandatory-single-space-separation` | boolean |
+| format | `mandatory-space-surrounding-operations` | boolean |
+| format | `line-breaks-after-println` | integer |
+| format | `mandatory-line-break-after-statement` | boolean |
+| format | `if-brace-below-line` | boolean |
+| format | `if-brace-same-line` | boolean |
+| format | `indent-inside-braces` (alias `indent-inside-if`) | integer |
 
-- **Stack:** Spring Boot + **Kotlin** (recomendado, porque PrintScript es Kotlin), JVM 21. Módulo nuevo: no existe todavía en el workspace.
-- **Dependencia de PrintScript:** por ahora alcanza con un composite build (`includeBuild("../PrintScript")`) o `mavenLocal`. La publicación como artefacto se define más adelante.
-- **Tests:** unitarios del adapter PrintScript (puede reutilizar casos del `TCK/`), del registry y de los controllers. **Coverage ≥ 80 %** (JaCoCo).
-- **CI:** build + tests + coverage en cada PR.
-- Docker y deploy se especifican en el próximo paso.
+CNC aplica una sola regla "de estructura" por llamada, así que el formateo corre en pasadas sucesivas, en este orden: (1) espaciado + `line-breaks-after-println`, (2) `mandatory-line-break-after-statement`, (3) llave del `if`, (4) indentación. Las pasadas vacías se omiten, por lo que las reglas se pueden combinar.
 
-## 9. Criterios de aceptación
+## 6. Worker asíncrono (Redis Streams)
 
-- [ ] `GET /languages` devuelve `printscript` con `1.0` y `1.1`.
-- [ ] `validate` de código inválido devuelve `valid: false` con `rule`, `line` y `column` correctos.
-- [ ] `format` y `lint` respetan las reglas recibidas, y si `rules` se omite aplican los defaults.
-- [ ] `execute` consume los inputs en orden, devuelve los outputs en orden de `println` y corta a los 5 s.
-- [ ] `test` devuelve `passed: true` solo si no hubo error y los outputs coinciden exactamente y en orden.
-- [ ] Un `{lang}` desconocido devuelve 404 `LANGUAGE_NOT_FOUND`. Una versión desconocida devuelve 400 `UNSUPPORTED_VERSION`.
-- [ ] Agregar un lenguaje "fake" en un test solo requiere una implementación de `Language` nueva.
+Con `APP_MODE=worker` o `all`, `RedisTaskWorker` (`SmartLifecycle`) consume el stream de tareas y publica resultados; con `web` no arranca. Ambos mensajes llevan el JSON en el campo `data`.
 
-## 10. Fuera de alcance de este paso
+**`TaskEvent`**: `taskId`, `snippetId`, `type` (`VALIDATE` | `LINT` | `FORMAT` | `TEST` | `EXECUTE`), `language`, `version`, `content`, `rules` (JSON como string, default `"{}"`), `inputs`, `expectedOutputs`, `contentHash` (SHA-256 hex, opcional).
 
-- Ejecución interactiva / streaming de outputs (US 9 y 10, "se ven más adelante"). Hoy `execute` es request → response.
-- Procesamiento asíncrono masivo (US 12, 15).
-- Autenticación.
+**`TaskResultEvent`**: `taskId`, `snippetId`, `type`, `contentHash` (eco, para que el consumidor descarte resultados viejos), `attempts`, `status`, `success` (`status == OK`, por compatibilidad), `errors` (`{rule, message, line, column}`), `formattedContent`, `outputs`, `passed`, `errorMessage`.
+
+**`status`**
+
+- `OK`: se procesó. LINT trae las violaciones en `errors` (vacío = cumple). FORMAT trae `formattedContent`. VALIDATE trae `errors` vacío. TEST y EXECUTE traen `outputs` (y `passed` en TEST).
+- `INVALID_SOURCE`: el código no parsea (VALIDATE inválido, LINT con diagnóstico `syntax`, FORMAT sobre código inválido, o EXECUTE/TEST con error `lexer`, `parser` o `semantic`).
+- `FAILED`: error no reintentable (lenguaje o versión no soportados, reglas inválidas, capacidad ausente), que se publica de inmediato, o intentos agotados. `errorMessage` dice el motivo.
+
+Un error de runtime del programa es `OK` con `errors`. CNC puede detectar errores semánticos en tiempo de ejecución y los reporta en `1:1`, así que pueden salir como `runtime`.
+
+**Tolerancia a fallos**
+
+- Al arrancar y en cada vuelta procesa primero sus pendientes (`XREADGROUP` con id `0`) y después los nuevos (`>`).
+- Periódicamente (la mitad de `REDIS_CLAIM_IDLE_MS`, acotado) reclama entradas colgadas de consumers caídos (XPENDING + XCLAIM con `minIdle = REDIS_CLAIM_IDLE_MS`) y las procesa.
+- El `XACK` va después de publicar el resultado. Si hay una excepción, la entrada queda pendiente y se reintenta.
+- Al llegar a `REDIS_MAX_ATTEMPTS` entregas publica `FAILED` con la causa y hace ACK (se saltea el mensaje venenoso).
+- `tasks:results` se recorta con `MAXLEN ~ 10000`.
+- Mensaje con JSON legible pero tarea inválida (`type` desconocido, etc.) y con `taskId`: `FAILED` con `errorMessage` y ACK. Sin JSON o sin `taskId`: se descarta con ACK.
+- `REDIS_CLAIM_IDLE_MS` debe superar la duración de la tarea más larga; si no, una tarea viva puede procesarse dos veces (inocuo con consumidores idempotentes).
+- Si el grupo o el stream se pierden (NOGROUP) o Redis estaba caído al arrancar, el loop recrea el grupo.
+
+**Variables de entorno**
+
+| Variable | Default | Descripción |
+|---|---|---|
+| `APP_MODE` | `all` | `web` (solo HTTP/WS), `worker` (solo Redis), `all` (ambos). |
+| `REDIS_URL` | `redis://localhost:6379` | Conexión a Redis. |
+| `REDIS_STREAM_TASKS` | `tasks:printscript` | Stream de entrada. |
+| `REDIS_STREAM_RESULTS` | `tasks:results` | Stream de salida. |
+| `REDIS_STREAM_GROUP` | `language-workers` | Consumer group (se crea con MKSTREAM si falta). |
+| `REDIS_STREAM_CONSUMER` | hostname | Nombre del consumer; único por réplica. |
+| `REDIS_MAX_ATTEMPTS` | `3` | Entregas antes de publicar `FAILED`. |
+| `REDIS_CLAIM_IDLE_MS` | `60000` | Inactividad para reclamar entradas de consumers caídos. |
+| `EXECUTION_INPUT_TIMEOUT` | `60` | Segundos esperando un `input` en el WebSocket. |
+| `EXECUTION_MAX_DURATION` | `300` | Segundos máximos de una sesión WebSocket. |
+| `EXECUTION_MAX_SESSIONS` | `8` | Sesiones WebSocket simultáneas. |
+
+## 7. `engineVersion` y revalidación
+
+`GET /languages` publica `engineVersion` por lenguaje: es la versión del artefacto CNC (`cncVersion` en `gradle.properties`, hoy `1.6.1`). El build la inyecta en `engine.properties` (`printscript.engine-version=${cncVersion}`) y `EngineConfig` la pasa a `PrintScriptEngine` (`unknown` si no se pudo leer).
+
+Snippets (`EngineVersionWatcher`) consulta `GET /languages` al arrancar y cada 10 minutos (`engine.check-interval`). Compara cada `engineVersion` con la última guardada en su tabla `language_engine_version`; si difiere o el lenguaje es nuevo, encola una tarea LINT por snippet por el pipeline asíncrono y guarda la versión. Así, cada versión nueva del parser re-evalúa todos los snippets. Para disparar una revalidación basta subir `cncVersion` y desplegar.
+
+## 8. Agregar un lenguaje
+
+1. Crear una clase Kotlin pura en `domain/engine/<lenguaje>/` que implemente `LanguageEngine` (`name` en minúsculas, `versions`, `engineVersion`) y las capacidades que soporte (`CodeValidator`, `CodeFormatter`, `CodeLinter`, `CodeExecutor`, y `InteractiveExecutor` si quiere WebSocket). Las capacidades que omita responden 501 `CAPABILITY_NOT_SUPPORTED`.
+2. Devolver `LanguageResult.Failure(DomainError.InvalidSource(...))` para código inválido en `format`, y `DomainError.InvalidRules` para reglas inválidas (como hace `PrintScriptEngine` capturando `InvalidRulesException`).
+3. Registrarla como bean en `config/EngineConfig.kt`. `LanguageRegistry` recibe todos los `LanguageEngine`, así que controllers, WebSocket y worker no cambian.
+4. Si usa un artefacto externo, exponer su versión en `engineVersion` para que Snippets revalide al actualizarlo.
+5. Agregar tests unitarios (sin contexto Spring) y mantener el gate de cobertura de 80 %.
+6. El campo `language` de los `TaskEvent` ya se resuelve por el registro, sin cambios en el worker.
+
+## 9. Requisitos no funcionales
+
+- Tests unitarios del motor, del registry, de los controllers, del WebSocket y del worker (Testcontainers con `redis:7-alpine`, requiere Docker). Cobertura mínima 80 % (JaCoCo).
+- `./gradlew check` corre ktlint, detekt, tests y la verificación de cobertura; es lo mismo que ejecuta CI.
+- Dependencia del motor: `com.github.TP1-2-INGSIS:printscript` desde GitHub Packages (ver README, sección 4.1).
