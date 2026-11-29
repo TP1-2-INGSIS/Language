@@ -39,6 +39,7 @@ dependencies {
     implementation("tools.jackson.module:jackson-module-kotlin")
     implementation("org.jetbrains.kotlin:kotlin-reflect")
     implementation("com.github.TP1-2-INGSIS:printscript:$cncVersion")
+    implementation("com.newrelic.agent.java:newrelic-api:8.25.0")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")

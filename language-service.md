@@ -170,6 +170,8 @@ Con `APP_MODE=worker` o `all`, `RedisTaskWorker` (`SmartLifecycle`) consume el s
 
 Un error de runtime del programa es `OK` con `errors`. CNC puede detectar errores semánticos en tiempo de ejecución y los reporta en `1:1`, así que pueden salir como `runtime`.
 
+**Observabilidad.** `TaskProcessor.process` está anotado con `@Trace(dispatcher = true)` (`com.newrelic.agent.java:newrelic-api`), de modo que cada tarea es una transacción de background en New Relic APM, nombrada `Worker/<TaskType>` (ej. `Worker/LINT`) y con los atributos custom `taskId`, `type` y `snippetId`. El agente lo provee la imagen base vía `JAVA_TOOL_OPTIONS`; sin agente, la API es un no-op.
+
 **Tolerancia a fallos**
 
 - Al arrancar y en cada vuelta procesa primero sus pendientes (`XREADGROUP` con id `0`) y después los nuevos (`>`).
