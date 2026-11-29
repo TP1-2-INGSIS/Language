@@ -1,5 +1,7 @@
 package ingsis.language.worker
 
+import com.newrelic.api.agent.NewRelic
+import com.newrelic.api.agent.Trace
 import ingsis.language.domain.model.Diagnostic
 import ingsis.language.domain.model.DomainError
 import ingsis.language.domain.model.LanguageResult
@@ -23,7 +25,17 @@ class TaskProcessor(
     private val m_executionService: ExecutionService,
     private val m_testingService: TestingService,
 ) {
-    fun process(task: TaskEvent): TaskResultEvent =
+    /** Each task is a New Relic background transaction (the API is a no-op when the agent is not attached). */
+    @Trace(dispatcher = true)
+    fun process(task: TaskEvent): TaskResultEvent {
+        NewRelic.setTransactionName("Worker", "Worker/${task.type}")
+        NewRelic.addCustomParameter("taskId", task.taskId)
+        NewRelic.addCustomParameter("type", task.type.name)
+        NewRelic.addCustomParameter("snippetId", task.snippetId)
+        return dispatch(task)
+    }
+
+    private fun dispatch(task: TaskEvent): TaskResultEvent =
         when (task.type) {
             TaskType.VALIDATE -> handleValidate(task)
             TaskType.FORMAT -> handleFormat(task)

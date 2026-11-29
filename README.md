@@ -39,7 +39,7 @@ flowchart TD
 * **Inversión de Dependencias (DIP) y Aislamiento:** Los motores de lenguaje son **Kotlin puro**, sin anotaciones ni dependencias de Spring. El ensamblado de beans vive en `config/EngineConfig.kt`, permitiendo correr pruebas unitarias en milisegundos sin levantar el contexto del framework.
 * **Segregación de Interfaces (ISP):** Cada lenguaje implementa solo las capacidades que soporta (`validate`, `format`, `lint`, `execute`).
 * **Testing como Orquestación (SRP):** El motor no contiene lógica de testing. `TestingService` corre la ejecución a través de `ExecutionService` y evalúa si la salida coincide con el resultado esperado (`expectedOutputs`).
-* **Seguridad en Ejecución:** Las ejecuciones cuentan con **timeouts estrictos** y workers dedicados para prevenir bloqueos por bucles infinitos (`while(true)`).
+* **Seguridad en Ejecución:** la ejecución interactiva por WebSocket tiene timeouts y un pool acotado de sesiones. `POST /execute` y las tareas del worker **no** tienen timeout propio (ver `language-service.md`).
 
 ---
 
@@ -75,12 +75,14 @@ src/main/kotlin/ingsis/language/
     │   ├── LanguageEngine.kt  # Contratos base (CodeValidator, CodeFormatter, CodeLinter, CodeExecutor)
     │   └── printscript/       # Adaptador PrintScriptEngine y abstracción PrintScriptRunner
     └── model/
-        ├── Diagnostic.kt      # Errores con regla, línea y columna
+        ├── Language.kt        # Lenguaje expuesto (nombre, versiones, engineVersion)
+        ├── ExecutionIO.kt     # Canales de entrada/salida/env para ejecución
+        ├── InvalidRulesException.kt # Reglas inválidas (-> 400 INVALID_RULES)
         ├── DomainError.kt     # Errores sellados del dominio (LanguageNotFound, etc.)
         ├── ExecutionReport.kt # Salidas capturadas, status y tiempo
         ├── LanguageResult.kt  # Result pattern funcional (Success / Failure)
         ├── TestReport.kt      # Resultado de prueba (passed, expectedOutputs, actualOutputs)
-        └── ValidationReport.kt# Diagnósticos de sintaxis y linting
+        └── ValidationReport.kt# Diagnostic (regla, línea, columna) y ValidationReport
 ```
 
 ---
@@ -122,7 +124,7 @@ Configurable mediante la variable de entorno `APP_MODE`:
 
 Para EXECUTE/TEST: error lexer, parser o semantic => `INVALID_SOURCE`; error de runtime => `OK` con `errors` (CNC puede detectar errores semánticos en runtime y los reporta siempre en `1:1`). `REDIS_CLAIM_IDLE_MS` debe superar la duración de la tarea más larga, o una tarea viva puede reclamarse y procesarse dos veces (inocuo con consumidores idempotentes).
 
-Contrato de mensajes (`TaskEvent` / `TaskResultEvent`, `status` = `OK` | `INVALID_SOURCE` | `FAILED`, `contentHash`, `attempts`) y semántica de reintentos: ver `language-service.md`, sección "Worker asíncrono".
+Contrato de mensajes (`TaskEvent` / `TaskResultEvent`, `status` = `OK` | `INVALID_SOURCE` | `FAILED`, `contentHash`, `attempts`) y semántica de reintentos: ver `language-service.md`, sección 6. Uso de `engineVersion` por Snippets y cómo agregar un lenguaje: secciones 7 y 8 del mismo documento.
 
 ---
 
@@ -140,7 +142,7 @@ WebSocket para correr un programa con `println` y `readInput` en vivo. Activo cu
 | servidor → cliente | `{"type":"error","message":"…","line":1,"column":1}` | Lenguaje/versión desconocidos, error de sintaxis o de runtime, timeout, `"busy"`; `line`/`column` solo si se conocen. Luego se cierra |
 
 * El código se valida antes de ejecutarse: un error de sintaxis o semántico produce `error` sin ningún `output`.
-* **Timeouts:** `EXECUTION_INPUT_TIMEOUT` segundos esperando un `input` (default 60) y 5 minutos de ejecución total (`EXECUTION_MAX_DURATION`, segundos, default 300). Al vencer se manda `error` y se cierra.
+* **Timeouts:** `EXECUTION_INPUT_TIMEOUT` segundos esperando un `input` (default 60), 10 s para recibir `start` y 5 minutos de ejecución total (`EXECUTION_MAX_DURATION`, segundos, default 300). Al vencer se manda `error` y se cierra.
 * **Concurrencia:** cada sesión corre en su propio hilo de un pool acotado (`EXECUTION_MAX_SESSIONS`, default 8). Si está lleno: `error` con mensaje `busy` y cierre.
 * `stop` o la desconexión del cliente interrumpen el hilo de ejecución. Un programa que hace un loop sin I/O no se puede interrumpir, pero la sesión igual se cierra al vencer el límite total.
 
