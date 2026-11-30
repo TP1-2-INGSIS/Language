@@ -1,5 +1,6 @@
 package ingsis.language.websocket
 
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -69,6 +70,11 @@ class ExecutionWebSocketTest {
 
         fun awaitClosed(): CloseStatus = closed.poll(5, TimeUnit.SECONDS) ?: error("session not closed")
     }
+
+    // max-sessions=1: a test that returns as soon as it read its last message must not leave the only execution slot
+    // taken by its session, or the next test's start is rejected as busy.
+    @AfterEach
+    fun releaseExecutionSlot() = awaitIdle()
 
     @Test
     fun `println only program streams outputs then finishes`() {
