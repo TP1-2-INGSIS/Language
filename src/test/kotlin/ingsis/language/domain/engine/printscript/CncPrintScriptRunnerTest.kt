@@ -30,6 +30,22 @@ class CncPrintScriptRunnerTest {
     }
 
     @Test
+    fun `lint diagnostics stay linear with many naming violations`() {
+        val count = 20_000
+        val code = (0 until count).joinToString("\n") { "let Bad_Name$it: number = 1;" }
+
+        val started = System.nanoTime()
+        val report = runner.lint(code, "1.1", """{"identifierFormat":"camel case"}""")
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+
+        assertEquals(count, report.diagnostics.size)
+        assertEquals(listOf(1, 2, count), listOf(0, 1, count - 1).map { report.diagnostics[it].line })
+        assertEquals(5, report.diagnostics.last().column)
+        // The former per-warning token rescan took ~20 s here (quadratic); linear is well under a second.
+        assertTrue(elapsedMs < 8_000, "lint took $elapsedMs ms")
+    }
+
+    @Test
     fun `lint accepts clean code and ignores unknown rules`() {
         val report = runner.lint("let myVar: number = 1;\nprintln(myVar);", "1.1", """{"unknown":true,"x":null}""")
 

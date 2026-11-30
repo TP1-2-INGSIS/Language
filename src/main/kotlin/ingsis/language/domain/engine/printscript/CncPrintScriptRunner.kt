@@ -116,7 +116,14 @@ internal fun Failure<*>.toDiagnostic(): Diagnostic {
 internal class LintDiagnostics(
     private val tokens: List<Token>,
 ) {
-    private val usedDeclarations = mutableSetOf<Int>()
+    /** Token index of every declared identifier (the token after a keyword), per name, in source order. */
+    private val declarations: Map<String, ArrayDeque<Int>> by lazy {
+        val byName = mutableMapOf<String, ArrayDeque<Int>>()
+        for (i in 1 until tokens.size) {
+            if (tokens[i - 1].type == TokenType.KEYWORD) byName.getOrPut(tokens[i].text) { ArrayDeque() }.addLast(i)
+        }
+        byName
+    }
 
     fun toDiagnostics(warnings: List<String>): List<Diagnostic> {
         val callQueues =
@@ -142,14 +149,9 @@ internal class LintDiagnostics(
 
     private fun naming(warning: String): Diagnostic {
         val name = Regex("""'(.*?)'""").find(warning)?.groupValues?.get(1)
-        val index =
-            tokens.indices.firstOrNull { i ->
-                i > 0 &&
-                    i !in usedDeclarations &&
-                    tokens[i].text == name &&
-                    tokens[i - 1].type == TokenType.KEYWORD
-            }
-        index?.let { usedDeclarations.add(it) }
+        // Each warning takes the next unused declaration of that name: O(1) instead of rescanning every token
+        // (that rescan made lint quadratic: 30k violations took ~50 s).
+        val index = name?.let { declarations[it]?.removeFirstOrNull() }
         val pos = index?.let { tokens[it].pos }
         return Diagnostic(RuleConfigMapper.IDENTIFIER_FORMAT, warning, (pos?.row ?: 0) + 1, (pos?.col ?: 0) + 1)
     }
