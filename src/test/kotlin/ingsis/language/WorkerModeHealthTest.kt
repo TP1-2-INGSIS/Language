@@ -1,6 +1,7 @@
 package ingsis.language
 
 import ingsis.language.resources.LanguageResource
+import ingsis.language.security.InternalTokenVerifier
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -15,13 +16,14 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 
 /**
- * APP_MODE=worker: the embedded server only serves the actuator health endpoints (Swarm healthcheck), and liveness
- * does not depend on Redis (unreachable here) while readiness does.
+ * APP_MODE=worker: the embedded server only serves the actuator health endpoints (Swarm healthcheck), without the
+ * internal token, and liveness does not depend on Redis (unreachable here) while readiness does.
  */
 @SpringBootTest(
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = [
         "ingsis.app.mode=worker",
+        "internal-auth.enabled=true",
         "spring.data.redis.url=redis://localhost:1",
         "spring.data.redis.timeout=500ms",
     ],
@@ -43,11 +45,12 @@ class WorkerModeHealthTest {
         )
 
     @Test
-    fun `worker mode exposes only health and keeps liveness independent of redis`() {
+    fun `worker mode exposes only health, needs no token and keeps liveness independent of redis`() {
         assertEquals(200, get("/actuator/health/liveness").statusCode())
         assertEquals(503, get("/actuator/health/readiness").statusCode())
         assertEquals(404, get("/languages").statusCode())
 
         assertTrue(context.getBeansOfType(LanguageResource::class.java).isEmpty())
+        assertTrue(context.getBeansOfType(InternalTokenVerifier::class.java).isEmpty())
     }
 }
