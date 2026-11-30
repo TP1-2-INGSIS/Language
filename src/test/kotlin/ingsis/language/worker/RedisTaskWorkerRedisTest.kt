@@ -2,6 +2,8 @@ package ingsis.language.worker
 
 import ingsis.language.domain.engine.printscript.CncPrintScriptRunner
 import ingsis.language.domain.engine.printscript.PrintScriptEngine
+import ingsis.language.execution.SlowEngine
+import ingsis.language.execution.testGuard
 import ingsis.language.services.ExecutionService
 import ingsis.language.services.LanguageRegistry
 import ingsis.language.services.LanguageService
@@ -54,9 +56,10 @@ class RedisTaskWorkerRedisTest {
         template.afterPropertiesSet()
 
         val registry = LanguageRegistry(listOf(PrintScriptEngine(CncPrintScriptRunner())))
-        val execution = ExecutionService(registry)
+        val guard = testGuard()
+        val execution = ExecutionService(registry, guard)
         realProcessor =
-            TaskProcessor(LanguageService(registry, execution, TestingService(execution)), execution, TestingService(execution))
+            TaskProcessor(LanguageService(registry, execution, TestingService(execution), guard), execution, TestingService(execution))
     }
 
     @AfterAll
@@ -370,6 +373,42 @@ class RedisTaskWorkerRedisTest {
         assertEquals(0, env.results().size)
         assertEquals(0, env.pendingCount())
         assertEquals(1, env.deadLetters().size)
+    }
+
+    @Test
+    fun `an execution timeout publishes FAILED at the first attempt, is acked, not retried and not dead-lettered`() {
+        val registry = LanguageRegistry(listOf(SlowEngine()))
+        val guard = testGuard(Duration.ofMillis(300))
+        val execution = ExecutionService(registry, guard)
+        val processor =
+            TaskProcessor(LanguageService(registry, execution, TestingService(execution), guard), execution, TestingService(execution))
+        val env = Env(processor)
+        val worker = env.worker()
+        env.enqueue(
+            TaskEvent(
+                taskId = "t-slow",
+                snippetId = "s-1",
+                type = TaskType.EXECUTE,
+                language = SlowEngine.NAME,
+                version = SlowEngine.VERSION,
+                content = "sleep:5000",
+            ),
+        )
+
+        val started = System.nanoTime()
+        worker.pollAndProcess(blockMs = 500)
+        val elapsedMs = Duration.ofNanos(System.nanoTime() - started).toMillis()
+
+        val result = env.results().single()
+        assertEquals("FAILED", result["status"].asString())
+        assertEquals("Tiempo de ejecución agotado (0.3 s)", result["errorMessage"].asString())
+        assertEquals(1, result["attempts"].asInt())
+        assertEquals(0, env.pendingCount())
+        assertEquals(0, env.deadLetters().size)
+        assertTrue(elapsedMs < 3_000, "the consumer loop must not wait for the engine ($elapsedMs ms)")
+
+        worker.pollAndProcess(blockMs = 100)
+        assertEquals(1, env.results().size)
     }
 
     @Test

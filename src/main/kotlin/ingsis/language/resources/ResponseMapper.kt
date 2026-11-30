@@ -14,6 +14,7 @@ fun DomainError.toResponse(): ResponseEntity<Any> {
             is DomainError.InvalidRules -> 400
             is DomainError.CapabilityNotSupported -> 501
             is DomainError.InvalidSource -> 422
+            is DomainError.ExecutionTimeout -> 422
         }
 
     return ResponseEntity

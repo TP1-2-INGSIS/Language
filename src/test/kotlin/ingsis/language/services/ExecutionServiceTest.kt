@@ -4,6 +4,7 @@ import ingsis.language.domain.engine.CodeExecutor
 import ingsis.language.domain.model.DomainError
 import ingsis.language.domain.model.ExecutionReport
 import ingsis.language.domain.model.LanguageResult
+import ingsis.language.execution.testGuard
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -11,7 +12,7 @@ import org.mockito.Mockito
 
 class ExecutionServiceTest {
     private val registry = Mockito.mock(LanguageRegistry::class.java)
-    private val service = ExecutionService(registry)
+    private val service = ExecutionService(registry, testGuard())
 
     @Test
     fun `execute delegates to executor and returns execution report`() {

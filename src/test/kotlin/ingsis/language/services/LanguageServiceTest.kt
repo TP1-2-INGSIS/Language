@@ -10,6 +10,7 @@ import ingsis.language.domain.model.Language
 import ingsis.language.domain.model.LanguageResult
 import ingsis.language.domain.model.TestReport
 import ingsis.language.domain.model.ValidationReport
+import ingsis.language.execution.testGuard
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -19,7 +20,7 @@ class LanguageServiceTest {
     private val registry = Mockito.mock(LanguageRegistry::class.java)
     private val executionService = Mockito.mock(ExecutionService::class.java)
     private val testingService = Mockito.mock(TestingService::class.java)
-    private val service = LanguageService(registry, executionService, testingService)
+    private val service = LanguageService(registry, executionService, testingService, testGuard())
 
     @Test
     fun `getAllLanguages delegates to registry and returns success`() {
