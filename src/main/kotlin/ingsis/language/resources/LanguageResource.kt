@@ -1,5 +1,6 @@
 package ingsis.language.resources
 
+import ingsis.language.config.ConditionalOnWebApi
 import ingsis.language.resources.dtos.ErrorResponse
 import ingsis.language.resources.dtos.ExecuteRequest
 import ingsis.language.resources.dtos.ExecutionResponse
@@ -25,6 +26,7 @@ import org.springframework.web.bind.annotation.RestController
 import tools.jackson.databind.JsonNode
 
 @RestController
+@ConditionalOnWebApi
 @RequestMapping("/languages", produces = [MediaType.APPLICATION_JSON_VALUE])
 class LanguageResource(
     private val m_service: LanguageService,

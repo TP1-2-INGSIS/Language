@@ -1,6 +1,6 @@
 package ingsis.language.websocket
 
-import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression
+import ingsis.language.config.ConditionalOnWebApi
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.web.socket.config.annotation.EnableWebSocket
@@ -11,12 +11,14 @@ import org.springframework.web.socket.server.standard.ServletServerContainerFact
 /** Interactive execution endpoint. Active whenever the web API is (APP_MODE web or all). */
 @Configuration
 @EnableWebSocket
-@ConditionalOnExpression("!'\${ingsis.app.mode:all}'.equalsIgnoreCase('worker')")
+@ConditionalOnWebApi
 class ExecutionSocketConfig(
     private val m_handler: ExecutionWebSocketHandler,
 ) : WebSocketConfigurer {
     override fun registerWebSocketHandlers(registry: WebSocketHandlerRegistry) {
-        registry.addHandler(m_handler, "/languages/{language}/run").setAllowedOriginPatterns("*")
+        registry
+            .addHandler(m_handler, "/languages/{language}/run")
+            .setAllowedOriginPatterns("*")
     }
 
     @Bean

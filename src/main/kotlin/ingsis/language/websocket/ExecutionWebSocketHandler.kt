@@ -1,5 +1,6 @@
 package ingsis.language.websocket
 
+import ingsis.language.config.ConditionalOnWebApi
 import ingsis.language.domain.engine.InteractiveExecutor
 import ingsis.language.domain.model.Diagnostic
 import ingsis.language.domain.model.ExecutionIO
@@ -7,7 +8,6 @@ import ingsis.language.domain.model.LanguageResult
 import ingsis.language.services.LanguageRegistry
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
-import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression
 import org.springframework.stereotype.Component
 import org.springframework.web.socket.CloseStatus
 import org.springframework.web.socket.TextMessage
@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 @Suppress("TooGenericExceptionCaught") // session boundary: any failure must reach the client as an error message
 @Component
-@ConditionalOnExpression("!'\${ingsis.app.mode:all}'.equalsIgnoreCase('worker')")
+@ConditionalOnWebApi
 class ExecutionWebSocketHandler(
     private val m_registry: LanguageRegistry,
     private val m_mapper: ObjectMapper,
