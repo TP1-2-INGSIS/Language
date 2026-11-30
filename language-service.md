@@ -30,18 +30,20 @@ Capas (`ingsis.language`):
 | `worker` | `RedisTaskWorker` (consumidor de Redis Streams), `TaskProcessor`, `events/` (`TaskEvent`, `TaskResultEvent`, `TaskType`, `TaskStatus`). |
 | `domain/engine` | Contratos Kotlin puros: `LanguageEngine`, `CodeValidator`, `CodeFormatter`, `CodeLinter`, `CodeExecutor`, `InteractiveExecutor`. Implementación en `printscript/` (`PrintScriptEngine`, `PrintScriptRunner`, `CncPrintScriptRunner`, `RuleConfigMapper`). |
 | `domain/model` | `Language`, `Diagnostic` y `ValidationReport` (ambos en `ValidationReport.kt`), `ExecutionReport`, `TestReport`, `ExecutionIO`, `DomainError`, `LanguageResult`, `InvalidRulesException`. |
-| `config` | `EngineConfig` (beans de los motores, lee `engine.properties`), `WebModeEnvironmentPostProcessor` (en `APP_MODE=web` desactiva el health check de Redis). |
+| `config` | `EngineConfig` (beans de los motores, lee `engine.properties`), `WebModeEnvironmentPostProcessor` (en `APP_MODE=web` saca Redis del health y del readiness), `@ConditionalOnWebApi` (controllers y WebSocket solo en `web`/`all`). |
+| `execution` | `EngineGuard` (timeout de toda llamada al motor sobre un pool acotado), `StuckExecutionMonitor` (hilos que ignoran la interrupción), `LivenessReporter` (dueño del `LivenessState`). |
+| `security` | Autenticación interna: `InternalTokenVerifier`, `InternalTokenFilter` (HTTP) e `InternalTokenHandshakeInterceptor` (WebSocket), cableados por `InternalAuthConfig` solo en `web`/`all`. |
 
 Decisiones clave:
 
 - **Capacidades por interfaz.** Un motor implementa `LanguageEngine` (`name`, `versions`, `engineVersion`) más las capacidades que soporta (`CodeValidator`, `CodeFormatter`, `CodeLinter`, `CodeExecutor`, `InteractiveExecutor`). `LanguageRegistry` recibe todos los `LanguageEngine` (beans de Spring), busca por nombre sin distinguir mayúsculas, verifica la versión y hace el cast a la capacidad pedida; si falta devuelve `CAPABILITY_NOT_SUPPORTED`.
-- **Errores como valores.** Los servicios devuelven `LanguageResult<T>` (`Success` / `Failure(DomainError)`). `DomainError` es sellado: `LanguageNotFound`, `UnsupportedVersion`, `CapabilityNotSupported`, `InvalidSource`, `InvalidRules`.
+- **Errores como valores.** Los servicios devuelven `LanguageResult<T>` (`Success` / `Failure(DomainError)`). `DomainError` es sellado: `LanguageNotFound`, `UnsupportedVersion`, `CapabilityNotSupported`, `InvalidSource`, `InvalidRules`, `ExecutionTimeout`.
 - **El test es orquestación.** `TestingService` ejecuta por `ExecutionService` y pasa si no hubo error y `outputs == expectedOutputs` (mismos elementos, mismo orden).
 - **Mismo código para REST y worker.** `TaskProcessor` usa los mismos servicios que los controllers.
 
 ## 3. API HTTP
 
-JSON UTF-8; los POST exigen `Content-Type: application/json`. `{lang}` es el id del lenguaje (`printscript`), `version` la versión (`"1.0"` o `"1.1"`). Un body ilegible o sin `version` da `400 BAD_REQUEST`.
+JSON UTF-8; los POST exigen `Content-Type: application/json`. Todo request (incluido el handshake del WebSocket) debe traer `X-Internal-Token` con el valor de `INTERNAL_API_TOKEN`; si falta o no coincide: `401 UNAUTHORIZED` con el formato de error de abajo. Exentos: `/actuator/health` y `/actuator/health/**`. `{lang}` es el id del lenguaje (`printscript`), `version` la versión (`"1.0"` o `"1.1"`). Un body ilegible o sin `version` da `400 BAD_REQUEST`.
 
 Formato de error:
 
@@ -55,7 +57,11 @@ Formato de error:
 | 400 | `UNSUPPORTED_VERSION` | La versión no está en `versions` del motor. |
 | 400 | `INVALID_RULES` | `rules` no es JSON válido o no es un objeto. |
 | 404 | `LANGUAGE_NOT_FOUND` | `{lang}` no registrado. |
-| 422 | `INVALID_SOURCE` | `format` sobre código que no valida; `diagnostics` trae los errores. |
+| 401 | `UNAUTHORIZED` | Falta `X-Internal-Token` o no coincide. |
+| 422 | `INVALID_SOURCE` | `format` sobre código que no valida; `diagnostics` trae los errores. También cualquier operación cuyo código excede la profundidad que soporta el motor (expresión o anidamiento demasiado largo: CNC recursa sobre el AST y desborda la pila). |
+| 422 | `EXECUTION_TIMEOUT` | validate / format / lint / execute / test superaron `ingsis.execution.timeout` (10 s). Mensaje `Tiempo de ejecución agotado (10 s)`. |
+| 500 | `ENGINE_ERROR` | El motor falló con un `Error` de la JVM (p. ej. memoria agotada). |
+| 503 | `BUSY` | Todos los hilos del motor ocupados y la cola llena. Transitorio. |
 | 501 | `CAPABILITY_NOT_SUPPORTED` | El motor no implementa la operación. |
 
 Un diagnóstico es `{rule, message, line, column}`, con línea y columna desde 1.
@@ -97,7 +103,7 @@ Request `{ "content": "...", "version": "1.1", "inputs": ["Ana"] }`. Siempre 200
 - `readEnv` lee de un mapa vacío (en REST no hay forma de pasar `env`), nunca del entorno del servidor.
 - Un error de lexer, parser o semántico se informa como `error` con esa `rule`.
 - CNC solo informa posición en algunos errores; si no la trae, el diagnóstico es `1:1`.
-- **No hay timeout en este endpoint** (ni en el worker): ejecuta en el hilo de la request y un `while(true)` lo bloquearía. Los límites de tiempo solo existen en el WebSocket (sección 4).
+- **Timeout:** como toda llamada al motor, corre en un pool acotado con un límite de reloj de `ingsis.execution.timeout` (10 s, cola incluida). Al vencer responde `422 EXECUTION_TIMEOUT` y el hilo se interrumpe (ver sección 9, liveness).
 
 ### `POST /languages/{lang}/test`
 
@@ -127,9 +133,9 @@ Reglas y límites (ver tabla de variables en la sección 6):
 
 - Antes de ejecutar valida el código: un error de sintaxis o semántico produce `error` sin ningún `output`.
 - Si no llega `start` en **10 s** (`ingsis.execution.start-timeout-seconds`, sin variable de entorno) se cierra con 1008. Un mensaje no JSON, de `type` desconocido o un segundo `start` también cierran con 1008.
-- Espera de `input`: **60 s** (`EXECUTION_INPUT_TIMEOUT`). Duración total: **300 s** (`EXECUTION_MAX_DURATION`). Al vencer se envía `error` y se cierra.
+- Espera de `input`: **60 s** (`EXECUTION_INPUT_TIMEOUT`). Duración total: **300 s** (`EXECUTION_MAX_DURATION`). Tiempo de motor: **10 s** (`INGSIS_EXECUTION_TIMEOUT`), que cuenta validación y ejecución pero no el tiempo bloqueado esperando un `input`; al vencer manda `error` `Tiempo de ejecución agotado (10 s)` y cierra con 1011. Al vencer cualquiera se envía `error` y se cierra.
 - Concurrencia: pool acotado de **8** sesiones (`EXECUTION_MAX_SESSIONS`); si está lleno, `error` con mensaje `busy` y cierre 1011.
-- `stop` o la desconexión interrumpen el hilo. Un programa que hace un loop sin I/O no se puede interrumpir, pero la sesión igual se cierra al vencer el límite total.
+- `stop` o la desconexión interrumpen el hilo. Si el hilo ignora la interrupción, la sesión igual se cierra y el hilo pasa a `StuckExecutionMonitor` (sección 9).
 
 ## 5. Mapeo de reglas (`RuleConfigMapper`)
 
@@ -166,7 +172,7 @@ Con `APP_MODE=worker` o `all`, `RedisTaskWorker` (`SmartLifecycle`) consume el s
 
 - `OK`: se procesó. LINT trae las violaciones en `errors` (vacío = cumple). FORMAT trae `formattedContent`. VALIDATE trae `errors` vacío. TEST y EXECUTE traen `outputs` (y `passed` en TEST).
 - `INVALID_SOURCE`: el código no parsea (VALIDATE inválido, LINT con diagnóstico `syntax`, FORMAT sobre código inválido, o EXECUTE/TEST con error `lexer`, `parser` o `semantic`).
-- `FAILED`: error no reintentable (lenguaje o versión no soportados, reglas inválidas, capacidad ausente), que se publica de inmediato, o intentos agotados. `errorMessage` dice el motivo.
+- `FAILED`: error no reintentable (lenguaje o versión no soportados, reglas inválidas, capacidad ausente, timeout de ejecución `Tiempo de ejecución agotado (10 s)`), que se publica de inmediato, o intentos agotados. `errorMessage` dice el motivo.
 
 Un error de runtime del programa es `OK` con `errors`. CNC puede detectar errores semánticos en tiempo de ejecución y los reporta en `1:1`, así que pueden salir como `runtime`.
 
@@ -177,9 +183,12 @@ Un error de runtime del programa es `OK` con `errors`. CNC puede detectar errore
 - Al arrancar y en cada vuelta procesa primero sus pendientes (`XREADGROUP` con id `0`) y después los nuevos (`>`).
 - Periódicamente (la mitad de `REDIS_CLAIM_IDLE_MS`, acotado) reclama entradas colgadas de consumers caídos (XPENDING + XCLAIM con `minIdle = REDIS_CLAIM_IDLE_MS`) y las procesa.
 - El `XACK` va después de publicar el resultado. Si hay una excepción, la entrada queda pendiente y se reintenta.
-- Al llegar a `REDIS_MAX_ATTEMPTS` entregas publica `FAILED` con la causa y hace ACK (se saltea el mensaje venenoso).
+- Al llegar a `REDIS_MAX_ATTEMPTS` entregas copia la entrada al stream de dead letters, publica `FAILED` con la causa y hace ACK (se saltea el mensaje venenoso).
+- **Dead letters** (`tasks:printscript:dead`, `REDIS_STREAM_DEAD`, `MAXLEN ~ 10000`): los campos originales de la entrada (`data`) más `originalId`, `reason`, `attempts` y `failedAt` (ISO-8601). Van ahí los intentos agotados y los mensajes venenosos (sin JSON, `type` desconocido, sin `taskId`). Un timeout de ejecución NO es dead letter: es un resultado normal del código del usuario (`FAILED`, sin reintento, ACK). Inspección y replay: README.
+- Un timeout no bloquea el loop: el consumidor espera como mucho el timeout y sigue; el hilo del motor queda a cargo de `StuckExecutionMonitor`.
+- Si el hilo del loop muere por un `Error` de la JVM, la liveness pasa a BROKEN (antes moría en silencio y la réplica quedaba sin consumir).
 - `tasks:results` se recorta con `MAXLEN ~ 10000`.
-- Mensaje con JSON legible pero tarea inválida (`type` desconocido, etc.) y con `taskId`: `FAILED` con `errorMessage` y ACK. Sin JSON o sin `taskId`: se descarta con ACK.
+- Mensaje con JSON legible pero tarea inválida (`type` desconocido, etc.) y con `taskId`: dead letter, `FAILED` con `errorMessage` y ACK. Sin JSON o sin `taskId`: dead letter y ACK, sin resultado (no hay a quién correlacionarlo).
 - `REDIS_CLAIM_IDLE_MS` debe superar la duración de la tarea más larga; si no, una tarea viva puede procesarse dos veces (inocuo con consumidores idempotentes).
 - Si el grupo o el stream se pierden (NOGROUP) o Redis estaba caído al arrancar, el loop recrea el grupo.
 
@@ -195,6 +204,14 @@ Un error de runtime del programa es `OK` con `errors`. CNC puede detectar errore
 | `REDIS_STREAM_CONSUMER` | hostname | Nombre del consumer; único por réplica. |
 | `REDIS_MAX_ATTEMPTS` | `3` | Entregas antes de publicar `FAILED`. |
 | `REDIS_CLAIM_IDLE_MS` | `60000` | Inactividad para reclamar entradas de consumers caídos. |
+| `REDIS_STREAM_DEAD` | `tasks:printscript:dead` | Stream de dead letters (`MAXLEN ~ 10000`). |
+| `INGSIS_EXECUTION_TIMEOUT` | `10s` | Límite de reloj de cada llamada al motor (HTTP, worker y tiempo de motor del WebSocket). |
+| `INGSIS_EXECUTION_POOL_SIZE` | `8` | Hilos del motor para HTTP y worker. |
+| `INGSIS_EXECUTION_QUEUE_CAPACITY` | `64` | Llamadas en espera; con la cola llena, `503 BUSY` (el worker reintenta). |
+| `INGSIS_EXECUTION_STUCK_THRESHOLD` | `2` | Hilos trabados a partir de los cuales la liveness pasa a DOWN. |
+| `INGSIS_EXECUTION_STUCK_GRACE` | `5s` | Tiempo tras la interrupción para considerar trabado un hilo (y período de re-chequeo). |
+| `INTERNAL_API_TOKEN` | (vacío) | Token compartido para `X-Internal-Token` (`web`/`all`). Vacío con la auth habilitada: no arranca. |
+| `INTERNAL_AUTH_ENABLED` | `true` | Solo `true` o `false`; cualquier otro valor no arranca. `false` (tests, compose local) loguea un WARN. |
 | `EXECUTION_INPUT_TIMEOUT` | `60` | Segundos esperando un `input` en el WebSocket. |
 | `EXECUTION_MAX_DURATION` | `300` | Segundos máximos de una sesión WebSocket. |
 | `EXECUTION_MAX_SESSIONS` | `8` | Sesiones WebSocket simultáneas. |
@@ -217,5 +234,7 @@ Snippets (`EngineVersionWatcher`) consulta `GET /languages` al arrancar y cada 1
 ## 9. Requisitos no funcionales
 
 - Tests unitarios del motor, del registry, de los controllers, del WebSocket y del worker (Testcontainers con `redis:7-alpine`, requiere Docker). Cobertura mínima 80 % (JaCoCo).
+- **Health** (Actuator, puerto 8080, sin token): solo se expone `health`, sin detalles. `/actuator/health/liveness` = `livenessState`; `/actuator/health/readiness` = `readinessState` + Redis en `worker`/`all` (en `web` solo `readinessState`, porque el modo web no usa Redis). En `APP_MODE=worker` el servidor embebido sigue levantado pero solo sirve los endpoints de health (los controllers y el WebSocket no existen), para que Swarm pueda chequearlo.
+- **Liveness y hilos trabados.** La JVM no puede matar un hilo. Si una llamada al motor vence y su hilo ignora la interrupción, sigue ocupando un hilo del pool y un core. `StuckExecutionMonitor` lo cuenta como trabado si sigue corriendo `INGSIS_EXECUTION_STUCK_GRACE` después; con `INGSIS_EXECUTION_STUCK_THRESHOLD` (2) trabados publica `LivenessState.BROKEN` y `/actuator/health/liveness` responde 503, así el healthcheck de Swarm reinicia el contenedor. Si los hilos terminan, vuelve a `CORRECT`.
 - `./gradlew check` corre ktlint, detekt, tests y la verificación de cobertura; es lo mismo que ejecuta CI.
 - Dependencia del motor: `com.github.TP1-2-INGSIS:printscript` desde GitHub Packages (ver README, sección 4.1).

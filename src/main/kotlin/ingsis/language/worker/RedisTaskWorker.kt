@@ -1,5 +1,6 @@
 package ingsis.language.worker
 
+import ingsis.language.execution.LivenessReporter
 import ingsis.language.worker.events.TaskEvent
 import ingsis.language.worker.events.TaskResultEvent
 import ingsis.language.worker.events.TaskStatus
@@ -26,6 +27,7 @@ import tools.jackson.databind.ObjectMapper
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -35,8 +37,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   retries), periodically reclaims entries idle in dead consumers, and finally reads new ones (`>`).
  * - A task is acknowledged only after its result has been published. A retryable exception leaves the entry
  *   pending so it is delivered again.
- * - After [m_maxAttempts] deliveries a `FAILED` result is published and the entry is acknowledged, which skips
- *   the poison message.
+ * - After [m_maxAttempts] deliveries, or when the payload is not a valid task (poison), the entry is copied to the
+ *   dead-letter stream [m_deadLetterStream] (original fields + `originalId`, `reason`, `attempts`, `failedAt`), a
+ *   `FAILED` result is published (when the task can be identified) and the entry is acknowledged. Execution timeouts
+ *   are a normal outcome of user code: a `FAILED` result, no retry, no dead letter.
+ * - If the loop thread dies from an [Error], liveness is marked BROKEN so the container is restarted instead of
+ *   silently not consuming.
  */
 @Component
 class RedisTaskWorker(
@@ -57,6 +63,9 @@ class RedisTaskWorker(
     private val m_maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
     @Value("\${ingsis.redis.claim-idle-ms:60000}")
     private val m_claimIdleMs: Long = DEFAULT_CLAIM_IDLE_MS,
+    @Value("\${ingsis.redis.stream.dead:tasks:printscript:dead}")
+    private val m_deadLetterStream: String = DEFAULT_DEAD_LETTER_STREAM,
+    private val m_liveness: LivenessReporter? = null,
 ) : SmartLifecycle {
     private val log = LoggerFactory.getLogger(RedisTaskWorker::class.java)
     private val running = AtomicBoolean(false)
@@ -168,9 +177,11 @@ class RedisTaskWorker(
 
     private fun processMessage(msg: MapRecord<String, String, String>) {
         val dataStr = msg.value["data"] ?: msg.value["payload"]
-        val task = dataStr?.let { m_objectMapper.parseTask(it) }
+        val task = dataStr?.let { m_objectMapper.parseTask(it) }?.takeIf { it.taskId.isNotBlank() }
         if (task == null) {
             val invalid = dataStr?.let { m_objectMapper.invalidTaskResult(it) }
+            val attempts = streamOps.deliveryCount(m_tasksStream, m_consumerGroup, msg.id)
+            deadLetter(msg, "Tarea inválida: no se pudo interpretar el mensaje", attempts)
             if (invalid != null) publish(invalid)
             log.error("Discarding invalid message id '${msg.id}' (result published: ${invalid != null})")
             acknowledge(msg.id)
@@ -178,7 +189,7 @@ class RedisTaskWorker(
         }
         val attempts = streamOps.deliveryCount(m_tasksStream, m_consumerGroup, msg.id)
         if (attempts > m_maxAttempts) {
-            publishFailure(msg.id, task, attempts, "Se agotaron los intentos ($m_maxAttempts)")
+            publishFailure(msg, task, attempts, "Se agotaron los intentos ($m_maxAttempts)")
             return
         }
         try {
@@ -191,16 +202,17 @@ class RedisTaskWorker(
                 throw e
             }
             log.error("Task '${task.taskId}' failed after $attempts attempts: ${e.message}", e)
-            publishFailure(msg.id, task, attempts, "Falló tras $attempts intentos: ${e.message ?: e.javaClass.simpleName}")
+            publishFailure(msg, task, attempts, "Falló tras $attempts intentos: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
     private fun publishFailure(
-        id: RecordId,
+        msg: MapRecord<String, String, String>,
         task: TaskEvent,
         attempts: Int,
         reason: String,
     ) {
+        deadLetter(msg, reason, attempts)
         publish(
             TaskResultEvent(
                 taskId = task.taskId,
@@ -212,7 +224,28 @@ class RedisTaskWorker(
                 errorMessage = reason,
             ),
         )
-        acknowledge(id)
+        acknowledge(msg.id)
+    }
+
+    /** Copies [msg] to the dead-letter stream (`MAXLEN ~`) with why and when it failed, for inspection and replay. */
+    private fun deadLetter(
+        msg: MapRecord<String, String, String>,
+        reason: String,
+        attempts: Int,
+    ) {
+        val fields =
+            msg.value +
+                mapOf(
+                    "originalId" to msg.id.value,
+                    "reason" to reason,
+                    "attempts" to attempts.toString(),
+                    "failedAt" to Instant.now().toString(),
+                )
+        streamOps.add(
+            StreamRecords.string(fields).withStreamKey(m_deadLetterStream),
+            XAddOptions.trim(TrimOptions.maxLen(DEAD_LETTER_MAX_LEN).approximate()),
+        )
+        log.warn("Entry '${msg.id}' moved to dead-letter stream '$m_deadLetterStream': $reason")
     }
 
     private fun publish(result: TaskResultEvent) {
@@ -227,28 +260,38 @@ class RedisTaskWorker(
         streamOps.acknowledge(m_tasksStream, m_consumerGroup, id)
     }
 
+    /** Starts the consumer loop. An [Error] that kills it marks liveness BROKEN: a dead consumer must not look healthy. */
+    @Suppress("TooGenericExceptionCaught") // loop boundary: any Error must be reported before the thread dies
     fun startWorkerLoop() {
         initConsumerGroup()
         running.set(true)
         workerThread =
             Thread(
                 {
-                    while (running.get()) {
-                        try {
-                            pollAndProcess()
-                            // Pending entries are re-delivered at once; back off so a failing task is not hammered.
-                            if (lastRecovered > 0) Thread.sleep(RETRY_BACKOFF_MS)
-                        } catch (e: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            break
-                        } catch (e: Exception) {
-                            if (running.get()) {
-                                log.error("Error in Redis worker loop: ${e.message}", e)
-                                Thread.sleep(ERROR_BACKOFF_MS)
-                                // Redis was down at boot, or the stream/group was lost (NOGROUP): recreate it.
-                                initConsumerGroup()
+                    try {
+                        while (running.get()) {
+                            try {
+                                pollAndProcess()
+                                // Pending entries are re-delivered at once; back off so a failing task is not hammered.
+                                if (lastRecovered > 0) Thread.sleep(RETRY_BACKOFF_MS)
+                            } catch (e: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                break
+                            } catch (e: Exception) {
+                                if (running.get()) {
+                                    log.error("Error in Redis worker loop: ${e.message}", e)
+                                    Thread.sleep(ERROR_BACKOFF_MS)
+                                    // Redis was down at boot, or the stream/group was lost (NOGROUP): recreate it.
+                                    initConsumerGroup()
+                                }
                             }
                         }
+                    } catch (e: Error) {
+                        if (running.getAndSet(false)) {
+                            log.error("Redis worker loop died, marking liveness BROKEN: ${e.javaClass.name}", e)
+                            m_liveness?.report(LIVENESS_REASON, broken = true)
+                        }
+                        throw e
                     }
                 },
                 "redis-worker-thread",
@@ -268,6 +311,9 @@ class RedisTaskWorker(
         const val DEFAULT_MAX_ATTEMPTS = 3
         const val DEFAULT_CLAIM_IDLE_MS = 60_000L
         const val RESULTS_MAX_LEN = 10_000L
+        const val DEAD_LETTER_MAX_LEN = 10_000L
+        const val DEFAULT_DEAD_LETTER_STREAM = "tasks:printscript:dead"
+        private const val LIVENESS_REASON = "redis-worker-loop-died"
         private const val MIN_RECLAIM_INTERVAL_MS = 100L
         private const val MAX_RECLAIM_INTERVAL_MS = 10_000L
         private const val RETRY_BACKOFF_MS = 1000L

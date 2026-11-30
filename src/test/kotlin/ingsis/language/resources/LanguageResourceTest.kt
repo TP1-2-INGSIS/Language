@@ -10,6 +10,9 @@ import ingsis.language.domain.model.ExecutionReport
 import ingsis.language.domain.model.Language
 import ingsis.language.domain.model.LanguageResult
 import ingsis.language.domain.model.ValidationReport
+import ingsis.language.execution.EngineGuard
+import ingsis.language.execution.LivenessReporter
+import ingsis.language.execution.StuckExecutionMonitor
 import ingsis.language.resources.dtos.ExecuteRequest
 import ingsis.language.resources.dtos.FormatRequest
 import ingsis.language.resources.dtos.LintRequest
@@ -37,7 +40,14 @@ import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import tools.jackson.databind.ObjectMapper
 
 @WebMvcTest(LanguageResource::class)
-@Import(LanguageService::class, ExecutionService::class, TestingService::class)
+@Import(
+    LanguageService::class,
+    ExecutionService::class,
+    TestingService::class,
+    EngineGuard::class,
+    StuckExecutionMonitor::class,
+    LivenessReporter::class,
+)
 @ActiveProfiles("test")
 class LanguageResourceTest {
     @Autowired

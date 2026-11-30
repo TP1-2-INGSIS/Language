@@ -1,13 +1,17 @@
 package ingsis.language.websocket
 
+import ingsis.language.config.ConditionalOnWebApi
 import ingsis.language.domain.engine.InteractiveExecutor
 import ingsis.language.domain.model.Diagnostic
+import ingsis.language.domain.model.DomainError
 import ingsis.language.domain.model.ExecutionIO
 import ingsis.language.domain.model.LanguageResult
+import ingsis.language.execution.AbandonedExecution
+import ingsis.language.execution.EngineGuard
+import ingsis.language.execution.StuckExecutionMonitor
 import ingsis.language.services.LanguageRegistry
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
-import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression
 import org.springframework.stereotype.Component
 import org.springframework.web.socket.CloseStatus
 import org.springframework.web.socket.TextMessage
@@ -16,11 +20,13 @@ import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorato
 import org.springframework.web.socket.handler.TextWebSocketHandler
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
+import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -31,10 +37,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Protocol: the client sends `start`, then optionally `input` / `stop`; the server sends `output`,
  * `input-request`, `finished` and `error`. Each session runs on its own thread taken from a bounded pool.
+ *
+ * Limits: [m_startTimeoutSeconds] to receive `start`, [m_inputTimeoutSeconds] per `readInput`, [m_maxDurationSeconds]
+ * for the whole session, and [m_computeTimeout] (`ingsis.execution.timeout`) of engine time: validation and
+ * execution count, time blocked waiting for an input does not.
  */
 @Suppress("TooGenericExceptionCaught") // session boundary: any failure must reach the client as an error message
 @Component
-@ConditionalOnExpression("!'\${ingsis.app.mode:all}'.equalsIgnoreCase('worker')")
+@ConditionalOnWebApi
 class ExecutionWebSocketHandler(
     private val m_registry: LanguageRegistry,
     private val m_mapper: ObjectMapper,
@@ -42,6 +52,8 @@ class ExecutionWebSocketHandler(
     @Value("\${ingsis.execution.max-duration-seconds:300}") private val m_maxDurationSeconds: Long,
     @Value("\${ingsis.execution.max-sessions:8}") maxSessions: Int,
     @Value("\${ingsis.execution.start-timeout-seconds:10}") private val m_startTimeoutSeconds: Long,
+    @Value("\${ingsis.execution.timeout:10s}") private val m_computeTimeout: Duration,
+    private val m_monitor: StuckExecutionMonitor,
 ) : TextWebSocketHandler() {
     private val log = LoggerFactory.getLogger(ExecutionWebSocketHandler::class.java)
     private val sessions = ConcurrentHashMap<String, RunSession>()
@@ -144,6 +156,7 @@ class ExecutionWebSocketHandler(
                 m_maxDurationSeconds,
                 TimeUnit.SECONDS,
             )
+        run.resumeCompute()
         try {
             val syntaxError = executor.firstSourceError(content, version)
             if (syntaxError != null) return run.fail(syntaxError)
@@ -155,12 +168,15 @@ class ExecutionWebSocketHandler(
                 )
             val error = executor.run(content, version, io)
             if (error != null) run.fail(error) else run.finish(mapOf("type" to "finished"))
+        } catch (_: StackOverflowError) {
+            run.fail(EngineGuard.TOO_DEEP_MESSAGE)
         } catch (e: Exception) {
             log.warn("Interactive execution failed: {}", e.javaClass.name)
             log.debug("Interactive execution failure detail", e)
             run.fail("Error interno de ejecución", status = CloseStatus.SERVER_ERROR)
         } finally {
             watchdog.cancel(false)
+            run.pauseCompute()
             run.thread = null
             Thread.interrupted()
         }
@@ -172,6 +188,7 @@ class ExecutionWebSocketHandler(
     ): String {
         run.inputs.clear()
         run.awaitingInput = true
+        run.pauseCompute()
         val value =
             try {
                 run.send(mapOf("type" to "input-request", "prompt" to prompt))
@@ -183,6 +200,7 @@ class ExecutionWebSocketHandler(
             run.fail("Tiempo de espera de input agotado ($m_inputTimeoutSeconds s)")
             error("Tiempo de espera de input agotado")
         }
+        run.resumeCompute()
         return value
     }
 
@@ -192,16 +210,43 @@ class ExecutionWebSocketHandler(
     private inner class RunSession(
         private val socket: WebSocketSession,
         val language: String,
-    ) {
+    ) : AbandonedExecution {
         val inputs = LinkedBlockingQueue<String>()
         val started = AtomicBoolean(false)
         private val done = AtomicBoolean(false)
 
-        @Volatile var thread: Thread? = null
+        @Volatile override var thread: Thread? = null
 
         @Volatile var awaitingInput = false
 
         @Volatile var future: Future<*>? = null
+
+        @Volatile private var computeTimer: ScheduledFuture<*>? = null
+
+        // Only touched by the execution thread.
+        private var computeLeftNanos = m_computeTimeout.toNanos()
+        private var computeResumedAt = 0L
+
+        override fun isRunning(): Boolean = thread != null
+
+        /** Starts or resumes the engine-time budget; when it runs out the session fails with the execution timeout. */
+        fun resumeCompute() {
+            computeResumedAt = System.nanoTime()
+            computeTimer =
+                watchdog.schedule(
+                    { fail(DomainError.ExecutionTimeout(m_computeTimeout).message, status = CloseStatus.SERVER_ERROR) },
+                    computeLeftNanos,
+                    TimeUnit.NANOSECONDS,
+                )
+        }
+
+        /** Stops counting engine time (waiting for an input, or the execution ended). */
+        fun pauseCompute() {
+            val timer = computeTimer ?: return
+            timer.cancel(false)
+            computeTimer = null
+            computeLeftNanos -= System.nanoTime() - computeResumedAt
+        }
 
         fun send(payload: Map<String, Any?>) {
             if (socket.isOpen) socket.sendMessage(TextMessage(m_mapper.writeValueAsString(payload)))
@@ -240,7 +285,10 @@ class ExecutionWebSocketHandler(
             }
             sessions.values.remove(this)
             future?.cancel(true)
-            thread?.takeIf { it !== Thread.currentThread() }?.interrupt()
+            val running = thread?.takeIf { it !== Thread.currentThread() } ?: return
+            running.interrupt()
+            // A thread that ignores the interruption keeps its pool slot: let the monitor track it.
+            m_monitor.abandoned(this)
         }
     }
 

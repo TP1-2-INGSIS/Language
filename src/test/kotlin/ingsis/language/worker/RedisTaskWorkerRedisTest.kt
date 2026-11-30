@@ -2,6 +2,8 @@ package ingsis.language.worker
 
 import ingsis.language.domain.engine.printscript.CncPrintScriptRunner
 import ingsis.language.domain.engine.printscript.PrintScriptEngine
+import ingsis.language.execution.SlowEngine
+import ingsis.language.execution.testGuard
 import ingsis.language.services.ExecutionService
 import ingsis.language.services.LanguageRegistry
 import ingsis.language.services.LanguageService
@@ -30,6 +32,7 @@ import org.testcontainers.utility.DockerImageName
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
 import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 
 /** Exercises [RedisTaskWorker] against a real Redis: retries, poison messages, crash recovery and reclaim. */
@@ -53,8 +56,10 @@ class RedisTaskWorkerRedisTest {
         template.afterPropertiesSet()
 
         val registry = LanguageRegistry(listOf(PrintScriptEngine(CncPrintScriptRunner())))
-        val execution = ExecutionService(registry)
-        realProcessor = TaskProcessor(LanguageService(registry, execution, TestingService(execution)), execution, TestingService(execution))
+        val guard = testGuard()
+        val execution = ExecutionService(registry, guard)
+        realProcessor =
+            TaskProcessor(LanguageService(registry, execution, TestingService(execution), guard), execution, TestingService(execution))
     }
 
     @AfterAll
@@ -68,6 +73,7 @@ class RedisTaskWorkerRedisTest {
     ) {
         val tasks = "tasks:${UUID.randomUUID()}"
         val results = "results:${UUID.randomUUID()}"
+        val dead = "dead:${UUID.randomUUID()}"
         val group = "group"
 
         fun worker(
@@ -86,6 +92,7 @@ class RedisTaskWorkerRedisTest {
             m_consumerName = consumer,
             m_maxAttempts = maxAttempts,
             m_claimIdleMs = claimIdleMs,
+            m_deadLetterStream = dead,
         ).also { it.initConsumerGroup() }
 
         fun enqueue(task: TaskEvent) {
@@ -94,6 +101,8 @@ class RedisTaskWorkerRedisTest {
 
         fun results(): List<JsonNode> =
             streamOps.range(results, Range.unbounded<String>()).orEmpty().map { objectMapper.readTree(it.value["data"]) }
+
+        fun deadLetters(): List<Map<String, String>> = streamOps.range(dead, Range.unbounded<String>()).orEmpty().map { it.value }
 
         fun pendingCount(): Long = streamOps.pending(tasks, group).totalPendingMessages
     }
@@ -183,6 +192,7 @@ class RedisTaskWorkerRedisTest {
         assertEquals(1, result["attempts"].asInt())
         assertTrue(result["errorMessage"].asString().contains("cobol"))
         assertEquals(0, env.pendingCount())
+        assertEquals(0, env.deadLetters().size, "a domain failure is a normal outcome, not a dead letter")
     }
 
     @Test
@@ -250,9 +260,16 @@ class RedisTaskWorkerRedisTest {
         assertEquals("hash-1", result["contentHash"].asString())
         assertTrue(result["errorMessage"].asString().contains("kaboom"))
         assertEquals(0, env.pendingCount())
+        val dead = env.deadLetters().single()
+        assertEquals(objectMapper.writeValueAsString(lintTask("let a: number = 1;")), dead["data"])
+        assertTrue(dead.getValue("reason").contains("kaboom"))
+        assertEquals("3", dead["attempts"])
+        assertTrue(dead.getValue("originalId").matches(Regex("\\d+-\\d+")))
+        Instant.parse(dead["failedAt"])
 
         worker.pollAndProcess(blockMs = 100)
         assertEquals(1, env.results().size)
+        assertEquals(1, env.deadLetters().size)
     }
 
     @Test
@@ -326,10 +343,11 @@ class RedisTaskWorkerRedisTest {
         assertTrue(result["attempts"].asInt() > 3)
         Mockito.verifyNoInteractions(processor)
         assertEquals(0, env.pendingCount())
+        assertEquals("Se agotaron los intentos (3)", env.deadLetters().single()["reason"])
     }
 
     @Test
-    fun `an unreadable payload is acked without publishing a result`() {
+    fun `an unreadable payload is dead-lettered and acked without publishing a result`() {
         val env = Env()
         val worker = env.worker()
         enqueueRaw(env, "{ not json")
@@ -338,6 +356,59 @@ class RedisTaskWorkerRedisTest {
 
         assertEquals(0, env.results().size)
         assertEquals(0, env.pendingCount())
+        val dead = env.deadLetters().single()
+        assertEquals("{ not json", dead["data"])
+        assertEquals("1", dead["attempts"])
+        assertTrue(dead.getValue("reason").startsWith("Tarea inválida"))
+    }
+
+    @Test
+    fun `a task without taskId is poison - dead-lettered, acked, no result`() {
+        val env = Env()
+        val worker = env.worker()
+        enqueueRaw(env, """{"type":"LINT","language":"printscript","version":"1.1","content":"let a: number = 1;"}""")
+
+        worker.pollAndProcess(blockMs = 500)
+
+        assertEquals(0, env.results().size)
+        assertEquals(0, env.pendingCount())
+        assertEquals(1, env.deadLetters().size)
+    }
+
+    @Test
+    fun `an execution timeout publishes FAILED at the first attempt, is acked, not retried and not dead-lettered`() {
+        val registry = LanguageRegistry(listOf(SlowEngine()))
+        val guard = testGuard(Duration.ofMillis(300))
+        val execution = ExecutionService(registry, guard)
+        val processor =
+            TaskProcessor(LanguageService(registry, execution, TestingService(execution), guard), execution, TestingService(execution))
+        val env = Env(processor)
+        val worker = env.worker()
+        env.enqueue(
+            TaskEvent(
+                taskId = "t-slow",
+                snippetId = "s-1",
+                type = TaskType.EXECUTE,
+                language = SlowEngine.NAME,
+                version = SlowEngine.VERSION,
+                content = "sleep:5000",
+            ),
+        )
+
+        val started = System.nanoTime()
+        worker.pollAndProcess(blockMs = 500)
+        val elapsedMs = Duration.ofNanos(System.nanoTime() - started).toMillis()
+
+        val result = env.results().single()
+        assertEquals("FAILED", result["status"].asString())
+        assertEquals("Tiempo de ejecución agotado (0.3 s)", result["errorMessage"].asString())
+        assertEquals(1, result["attempts"].asInt())
+        assertEquals(0, env.pendingCount())
+        assertEquals(0, env.deadLetters().size)
+        assertTrue(elapsedMs < 3_000, "the consumer loop must not wait for the engine ($elapsedMs ms)")
+
+        worker.pollAndProcess(blockMs = 100)
+        assertEquals(1, env.results().size)
     }
 
     @Test
@@ -355,6 +426,7 @@ class RedisTaskWorkerRedisTest {
         assertEquals("h9", result["contentHash"].asString())
         assertTrue(result["errorMessage"].asString().contains("BOGUS"))
         assertEquals(0, env.pendingCount())
+        assertEquals(1, env.deadLetters().size)
     }
 
     private fun anyTask(): TaskEvent = Mockito.any(TaskEvent::class.java) ?: TaskEvent()

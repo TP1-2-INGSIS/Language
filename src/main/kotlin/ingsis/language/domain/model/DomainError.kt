@@ -1,5 +1,8 @@
 package ingsis.language.domain.model
 
+import java.math.BigDecimal
+import java.time.Duration
+
 sealed interface DomainError {
     val code: String
     val message: String
@@ -39,4 +42,22 @@ sealed interface DomainError {
     ) : DomainError {
         override val code: String = "INVALID_RULES"
     }
+
+    /** The engine did not finish within the configured wall-clock limit (`ingsis.execution.timeout`). */
+    data class ExecutionTimeout(
+        val timeout: Duration,
+    ) : DomainError {
+        override val code: String = "EXECUTION_TIMEOUT"
+        override val message: String = "Tiempo de ejecución agotado (${secondsLabel(timeout)} s)"
+    }
 }
+
+private const val MILLIS_DIGITS = 3
+
+/** Whole seconds when exact ("10"), otherwise seconds with the needed decimals ("0.5"). */
+private fun secondsLabel(duration: Duration): String =
+    BigDecimal
+        .valueOf(duration.toMillis())
+        .movePointLeft(MILLIS_DIGITS)
+        .stripTrailingZeros()
+        .toPlainString()
