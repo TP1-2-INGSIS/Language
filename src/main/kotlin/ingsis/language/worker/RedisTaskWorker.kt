@@ -1,6 +1,7 @@
 package ingsis.language.worker
 
 import ingsis.language.execution.LivenessReporter
+import ingsis.language.logging.LogContext
 import ingsis.language.worker.events.TaskEvent
 import ingsis.language.worker.events.TaskResultEvent
 import ingsis.language.worker.events.TaskStatus
@@ -44,6 +45,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - If the loop thread dies from an [Error], liveness is marked BROKEN so the container is restarted instead of
  *   silently not consuming.
  */
+@Suppress("TooManyFunctions") // consumer loop, recovery, retry and dead letter live together on purpose
 @Component
 class RedisTaskWorker(
     private val m_redisTemplate: StringRedisTemplate,
@@ -169,7 +171,8 @@ class RedisTaskWorker(
             try {
                 processMessage(msg)
             } catch (e: Exception) {
-                log.error("Failed to process message id '${msg.id}', it stays pending: ${e.message}", e)
+                log.error("message.failed entryId={} error={}", msg.id, e.javaClass.simpleName)
+                log.debug("Failed to process message id '${msg.id}': ${e.message}", e)
             }
         }
         return messages.size
@@ -181,28 +184,81 @@ class RedisTaskWorker(
         if (task == null) {
             val invalid = dataStr?.let { m_objectMapper.invalidTaskResult(it) }
             val attempts = streamOps.deliveryCount(m_tasksStream, m_consumerGroup, msg.id)
-            deadLetter(msg, "Tarea inválida: no se pudo interpretar el mensaje", attempts)
+            deadLetter(msg, "Tarea inválida: no se pudo interpretar el mensaje", attempts, logReason = "invalid_payload")
             if (invalid != null) publish(invalid)
             log.error("Discarding invalid message id '${msg.id}' (result published: ${invalid != null})")
             acknowledge(msg.id)
             return
         }
+        LogContext.with(
+            LogContext.REQUEST_ID to LogContext.validRequestId(task.requestId),
+            LogContext.SNIPPET_ID to task.snippetId,
+            LogContext.TASK_ID to task.taskId,
+            LogContext.TASK_TYPE to task.type.name,
+        ) {
+            try {
+                processTask(msg, task)
+            } catch (e: Exception) {
+                // Not acknowledged: it stays pending and is delivered again. Logged here to carry the task MDC.
+                log.error(
+                    "task.error taskId={} snippetId={} type={} error={}",
+                    task.taskId,
+                    task.snippetId,
+                    task.type,
+                    e.javaClass.simpleName,
+                )
+                log.debug("Task '${task.taskId}' failed unexpectedly: ${e.message}", e)
+            }
+        }
+    }
+
+    private fun processTask(
+        msg: MapRecord<String, String, String>,
+        task: TaskEvent,
+    ) {
         val attempts = streamOps.deliveryCount(m_tasksStream, m_consumerGroup, msg.id)
         if (attempts > m_maxAttempts) {
             publishFailure(msg, task, attempts, "Se agotaron los intentos ($m_maxAttempts)")
             return
         }
+        val startedAt = System.nanoTime()
         try {
             val result = m_taskProcessor.process(task).copy(attempts = attempts)
             publish(result)
             acknowledge(msg.id)
+            val durationMs = Duration.ofNanos(System.nanoTime() - startedAt).toMillis()
+            log.info(
+                "task.processed taskId={} snippetId={} type={} status={} durationMs={} attempt={}",
+                task.taskId,
+                task.snippetId,
+                task.type,
+                result.status,
+                durationMs,
+                attempts,
+            )
         } catch (e: Exception) {
             if (attempts < m_maxAttempts) {
-                log.warn("Attempt $attempts/$m_maxAttempts of task '${task.taskId}' failed, will retry: ${e.message}")
-                throw e
+                log.warn(
+                    "task.retry taskId={} snippetId={} type={} attempt={} maxAttempts={} error={}",
+                    task.taskId,
+                    task.snippetId,
+                    task.type,
+                    attempts,
+                    m_maxAttempts,
+                    e.javaClass.simpleName,
+                )
+                log.debug("Attempt $attempts/$m_maxAttempts of task '${task.taskId}' failed: ${e.message}", e)
+                return
             }
-            log.error("Task '${task.taskId}' failed after $attempts attempts: ${e.message}", e)
-            publishFailure(msg, task, attempts, "Falló tras $attempts intentos: ${e.message ?: e.javaClass.simpleName}")
+            log.debug("Task '${task.taskId}' failed after $attempts attempts: ${e.message}", e)
+            publishFailure(
+                msg,
+                task,
+                attempts,
+                "Falló tras $attempts intentos: ${e.message ?: e.javaClass.simpleName}",
+                logReason = "attempts_failed",
+                error = e.javaClass.simpleName,
+            )
         }
     }
 
@@ -211,8 +267,10 @@ class RedisTaskWorker(
         task: TaskEvent,
         attempts: Int,
         reason: String,
+        logReason: String = "max_attempts",
+        error: String? = null,
     ) {
-        deadLetter(msg, reason, attempts)
+        deadLetter(msg, reason, attempts, task, logReason, error)
         publish(
             TaskResultEvent(
                 taskId = task.taskId,
@@ -232,6 +290,9 @@ class RedisTaskWorker(
         msg: MapRecord<String, String, String>,
         reason: String,
         attempts: Int,
+        task: TaskEvent? = null,
+        logReason: String = "max_attempts",
+        error: String? = null,
     ) {
         val fields =
             msg.value +
@@ -245,7 +306,17 @@ class RedisTaskWorker(
             StreamRecords.string(fields).withStreamKey(m_deadLetterStream),
             XAddOptions.trim(TrimOptions.maxLen(DEAD_LETTER_MAX_LEN).approximate()),
         )
-        log.warn("Entry '${msg.id}' moved to dead-letter stream '$m_deadLetterStream': $reason")
+        log.warn(
+            "task.dead_lettered taskId={} snippetId={} type={} reason={} attempts={} entryId={} stream={}{}",
+            task?.taskId.orEmpty(),
+            task?.snippetId.orEmpty(),
+            task?.type?.name.orEmpty(),
+            logReason,
+            attempts,
+            msg.id,
+            m_deadLetterStream,
+            error?.let { " error=$it" }.orEmpty(),
+        )
     }
 
     private fun publish(result: TaskResultEvent) {

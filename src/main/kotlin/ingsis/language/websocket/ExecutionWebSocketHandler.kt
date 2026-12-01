@@ -9,6 +9,7 @@ import ingsis.language.domain.model.LanguageResult
 import ingsis.language.execution.AbandonedExecution
 import ingsis.language.execution.EngineGuard
 import ingsis.language.execution.StuckExecutionMonitor
+import ingsis.language.logging.LogContext
 import ingsis.language.services.LanguageRegistry
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
@@ -31,6 +32,8 @@ import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -80,9 +83,13 @@ class ExecutionWebSocketHandler(
 
     override fun afterConnectionEstablished(session: WebSocketSession) {
         val decorated = ConcurrentWebSocketSessionDecorator(session, SEND_TIME_LIMIT_MS, SEND_BUFFER_LIMIT)
+        LogContext.validRequestId(session.handshakeHeaders.getFirst(LogContext.REQUEST_ID_HEADER))?.let {
+            session.attributes[LogContext.REQUEST_ID] = it
+        }
         val run =
             RunSession(
                 decorated,
+                session.attributes[LogContext.REQUEST_ID] as? String,
                 session.uri
                     ?.path
                     ?.let(::languageOf)
@@ -142,6 +149,8 @@ class ExecutionWebSocketHandler(
                 is LanguageResult.Success -> found.value
                 is LanguageResult.Failure -> return run.fail(found.error.message)
             }
+        run.version = version
+        run.announceStart()
         launch(run) { execute(run, executor, content, version, env) }
     }
 
@@ -150,11 +159,11 @@ class ExecutionWebSocketHandler(
         run: RunSession,
         block: () -> Unit,
     ) {
-        if (!slots.tryAcquire()) return run.fail("busy", status = CloseStatus.SERVER_ERROR)
+        if (!slots.tryAcquire()) return run.fail("busy", status = CloseStatus.SERVER_ERROR, outcome = OUTCOME_BUSY)
         try {
             pool.execute {
                 try {
-                    if (run.attach()) block()
+                    if (run.attach()) LogContext.with(LogContext.REQUEST_ID to run.requestId, block = block)
                 } finally {
                     run.detach()
                     slots.release()
@@ -162,7 +171,7 @@ class ExecutionWebSocketHandler(
             }
         } catch (_: RejectedExecutionException) {
             slots.release()
-            run.fail("busy", status = CloseStatus.SERVER_ERROR)
+            run.fail("busy", status = CloseStatus.SERVER_ERROR, outcome = OUTCOME_BUSY)
         }
     }
 
@@ -176,7 +185,13 @@ class ExecutionWebSocketHandler(
     ) {
         val watchdog =
             watchdog.schedule(
-                { run.fail("Tiempo máximo de ejecución excedido ($m_maxDurationSeconds s)", status = CloseStatus.SERVER_ERROR) },
+                {
+                    run.fail(
+                        "Tiempo máximo de ejecución excedido ($m_maxDurationSeconds s)",
+                        status = CloseStatus.SERVER_ERROR,
+                        outcome = OUTCOME_TIMEOUT,
+                    )
+                },
                 m_maxDurationSeconds,
                 TimeUnit.SECONDS,
             )
@@ -209,6 +224,7 @@ class ExecutionWebSocketHandler(
         prompt: String,
     ): String {
         run.inputs.clear()
+        run.inputsRequested.incrementAndGet()
         run.awaitingInput = true
         run.pauseCompute()
         val value =
@@ -219,7 +235,7 @@ class ExecutionWebSocketHandler(
                 run.awaitingInput = false
             }
         if (value == null) {
-            run.fail("Tiempo de espera de input agotado ($m_inputTimeoutSeconds s)")
+            run.fail("Tiempo de espera de input agotado ($m_inputTimeoutSeconds s)", outcome = OUTCOME_TIMEOUT)
             error("Tiempo de espera de input agotado")
         }
         run.resumeCompute()
@@ -229,12 +245,18 @@ class ExecutionWebSocketHandler(
     private fun languageOf(path: String): String = path.removeSuffix("/").removeSuffix("/run").substringAfterLast('/')
 
     /** State of one connected client. Terminal messages are sent exactly once. */
+    @Suppress("TooManyFunctions") // one session's lifecycle (timers, sending, logging, finishing)
     private inner class RunSession(
         private val socket: WebSocketSession,
+        val requestId: String?,
         val language: String,
     ) : AbandonedExecution {
         val inputs = LinkedBlockingQueue<String>()
         val started = AtomicBoolean(false)
+        val inputsRequested = AtomicInteger(0)
+
+        @Volatile var version = ""
+        private val startedAtNanos = AtomicLong(0)
         private val done = AtomicBoolean(false)
 
         // Guards [thread] so that an interruption sent by this session can never reach the pooled thread once it
@@ -287,7 +309,13 @@ class ExecutionWebSocketHandler(
             computeResumedAt = System.nanoTime()
             computeTimer =
                 watchdog.schedule(
-                    { fail(DomainError.ExecutionTimeout(m_computeTimeout).message, status = CloseStatus.SERVER_ERROR) },
+                    {
+                        fail(
+                            DomainError.ExecutionTimeout(m_computeTimeout).message,
+                            status = CloseStatus.SERVER_ERROR,
+                            outcome = OUTCOME_TIMEOUT,
+                        )
+                    },
                     computeLeftNanos,
                     TimeUnit.NANOSECONDS,
                 )
@@ -309,6 +337,30 @@ class ExecutionWebSocketHandler(
 
         fun isDone(): Boolean = done.get()
 
+        /** Logs `run.session.started` (once the client sent `start` and the language/version resolved). */
+        fun announceStart() {
+            startedAtNanos.set(System.nanoTime())
+            inContext { log.info("run.session.started language={} version={}", language, version) }
+        }
+
+        private fun announceFinish(outcome: String) {
+            val startedAt = startedAtNanos.get()
+            if (startedAt == 0L) return
+            val durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+            inContext {
+                log.info(
+                    "run.session.finished language={} version={} outcome={} durationMs={} inputsRequested={}",
+                    language,
+                    version,
+                    outcome,
+                    durationMs,
+                    inputsRequested.get(),
+                )
+            }
+        }
+
+        private fun <T> inContext(block: () -> T): T = LogContext.with(LogContext.REQUEST_ID to requestId, block = block)
+
         fun fail(diagnostic: Diagnostic) = fail(diagnostic.message, diagnostic.line, diagnostic.column)
 
         fun fail(
@@ -316,6 +368,7 @@ class ExecutionWebSocketHandler(
             line: Int? = null,
             column: Int? = null,
             status: CloseStatus = CloseStatus.NORMAL,
+            outcome: String = OUTCOME_ERROR,
         ) = finish(
             buildMap {
                 put("type", "error")
@@ -324,6 +377,7 @@ class ExecutionWebSocketHandler(
                 column?.let { put("column", it) }
             },
             status,
+            outcome,
         )
 
         /**
@@ -337,8 +391,10 @@ class ExecutionWebSocketHandler(
         fun finish(
             message: Map<String, Any?>?,
             status: CloseStatus = CloseStatus.NORMAL,
+            outcome: String? = null,
         ) {
             if (!done.compareAndSet(false, true)) return
+            announceFinish(outcome ?: if (message == null) OUTCOME_STOPPED else OUTCOME_FINISHED)
             val locked = awaitSendTurn()
             try {
                 message?.let(::write)
@@ -368,6 +424,11 @@ class ExecutionWebSocketHandler(
     }
 
     private companion object {
+        const val OUTCOME_FINISHED = "finished"
+        const val OUTCOME_ERROR = "error"
+        const val OUTCOME_STOPPED = "stopped"
+        const val OUTCOME_TIMEOUT = "timeout"
+        const val OUTCOME_BUSY = "busy"
         const val IDLE_SECONDS = 30L
         const val SEND_TIME_LIMIT_MS = 10_000
         const val SEND_BUFFER_LIMIT = 512 * 1024
