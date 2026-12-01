@@ -1,6 +1,7 @@
 package ingsis.language.worker
 
 import ingsis.language.execution.LivenessReporter
+import ingsis.language.logging.LogContext
 import ingsis.language.worker.events.TaskEvent
 import ingsis.language.worker.events.TaskResultEvent
 import ingsis.language.worker.events.TaskStatus
@@ -44,6 +45,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - If the loop thread dies from an [Error], liveness is marked BROKEN so the container is restarted instead of
  *   silently not consuming.
  */
+@Suppress("TooManyFunctions") // consumer loop, recovery, retry and dead letter live together on purpose
 @Component
 class RedisTaskWorker(
     private val m_redisTemplate: StringRedisTemplate,
@@ -187,18 +189,50 @@ class RedisTaskWorker(
             acknowledge(msg.id)
             return
         }
+        LogContext.with(
+            LogContext.REQUEST_ID to LogContext.validRequestId(task.requestId),
+            LogContext.SNIPPET_ID to task.snippetId,
+            LogContext.TASK_ID to task.taskId,
+            LogContext.TASK_TYPE to task.type.name,
+        ) { processTask(msg, task) }
+    }
+
+    private fun processTask(
+        msg: MapRecord<String, String, String>,
+        task: TaskEvent,
+    ) {
         val attempts = streamOps.deliveryCount(m_tasksStream, m_consumerGroup, msg.id)
         if (attempts > m_maxAttempts) {
             publishFailure(msg, task, attempts, "Se agotaron los intentos ($m_maxAttempts)")
             return
         }
+        val startedAt = System.nanoTime()
         try {
             val result = m_taskProcessor.process(task).copy(attempts = attempts)
             publish(result)
             acknowledge(msg.id)
+            val durationMs = Duration.ofNanos(System.nanoTime() - startedAt).toMillis()
+            log.info(
+                "task.processed taskId={} snippetId={} type={} status={} durationMs={} attempt={}",
+                task.taskId,
+                task.snippetId,
+                task.type,
+                result.status,
+                durationMs,
+                attempts,
+            )
         } catch (e: Exception) {
             if (attempts < m_maxAttempts) {
-                log.warn("Attempt $attempts/$m_maxAttempts of task '${task.taskId}' failed, will retry: ${e.message}")
+                log.warn(
+                    "task.retry taskId={} snippetId={} type={} attempt={} maxAttempts={} error={}",
+                    task.taskId,
+                    task.snippetId,
+                    task.type,
+                    attempts,
+                    m_maxAttempts,
+                    e.javaClass.simpleName,
+                )
+                log.debug("Attempt $attempts/$m_maxAttempts of task '${task.taskId}' failed: ${e.message}", e)
                 throw e
             }
             log.error("Task '${task.taskId}' failed after $attempts attempts: ${e.message}", e)
@@ -212,7 +246,7 @@ class RedisTaskWorker(
         attempts: Int,
         reason: String,
     ) {
-        deadLetter(msg, reason, attempts)
+        deadLetter(msg, reason, attempts, task)
         publish(
             TaskResultEvent(
                 taskId = task.taskId,
@@ -232,6 +266,7 @@ class RedisTaskWorker(
         msg: MapRecord<String, String, String>,
         reason: String,
         attempts: Int,
+        task: TaskEvent? = null,
     ) {
         val fields =
             msg.value +
@@ -245,7 +280,16 @@ class RedisTaskWorker(
             StreamRecords.string(fields).withStreamKey(m_deadLetterStream),
             XAddOptions.trim(TrimOptions.maxLen(DEAD_LETTER_MAX_LEN).approximate()),
         )
-        log.warn("Entry '${msg.id}' moved to dead-letter stream '$m_deadLetterStream': $reason")
+        log.warn(
+            "task.dead_lettered taskId={} snippetId={} type={} reason=\"{}\" attempts={} entryId={} stream={}",
+            task?.taskId.orEmpty(),
+            task?.snippetId.orEmpty(),
+            task?.type?.name.orEmpty(),
+            reason,
+            attempts,
+            msg.id,
+            m_deadLetterStream,
+        )
     }
 
     private fun publish(result: TaskResultEvent) {

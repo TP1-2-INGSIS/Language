@@ -31,6 +31,14 @@ class InternalAuthConfig {
             addUrlPatterns("/*")
         }
 
+    /** Runs before the token filter so that even a rejected request is logged with its `requestId`. */
+    @Bean
+    fun requestIdFilter(): FilterRegistrationBean<RequestIdFilter> =
+        FilterRegistrationBean(RequestIdFilter()).apply {
+            order = Ordered.HIGHEST_PRECEDENCE + FILTER_ORDER_OFFSET - 1
+            addUrlPatterns("/*")
+        }
+
     @Bean
     fun internalTokenHandshakeInterceptor(
         verifier: InternalTokenVerifier,

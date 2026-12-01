@@ -164,7 +164,7 @@ CNC aplica una sola regla "de estructura" por llamada, así que el formateo corr
 
 Con `APP_MODE=worker` o `all`, `RedisTaskWorker` (`SmartLifecycle`) consume el stream de tareas y publica resultados; con `web` no arranca. Ambos mensajes llevan el JSON en el campo `data`.
 
-**`TaskEvent`**: `taskId`, `snippetId`, `type` (`VALIDATE` | `LINT` | `FORMAT` | `TEST` | `EXECUTE`), `language`, `version`, `content`, `rules` (JSON como string, default `"{}"`), `inputs`, `expectedOutputs`, `contentHash` (SHA-256 hex, opcional).
+**`TaskEvent`**: `taskId`, `snippetId`, `type` (`VALIDATE` | `LINT` | `FORMAT` | `TEST` | `EXECUTE`), `language`, `version`, `content`, `rules` (JSON como string, default `"{}"`), `inputs`, `expectedOutputs`, `contentHash` (SHA-256 hex, opcional), `requestId` (opcional, id de correlación de la request original; solo se usa para logs; si falta o es inválido se ignora, igual que los campos desconocidos).
 
 **`TaskResultEvent`**: `taskId`, `snippetId`, `type`, `contentHash` (eco, para que el consumidor descarte resultados viejos), `attempts`, `status`, `success` (`status == OK`, por compatibilidad), `errors` (`{rule, message, line, column}`), `formattedContent`, `outputs`, `passed`, `errorMessage`.
 
@@ -236,5 +236,16 @@ Snippets (`EngineVersionWatcher`) consulta `GET /languages` al arrancar y cada 1
 - Tests unitarios del motor, del registry, de los controllers, del WebSocket y del worker (Testcontainers con `redis:7-alpine`, requiere Docker). Cobertura mínima 80 % (JaCoCo).
 - **Health** (Actuator, puerto 8080, sin token): solo se expone `health`, sin detalles. `/actuator/health/liveness` = `livenessState`; `/actuator/health/readiness` = `readinessState` + Redis en `worker`/`all` (en `web` solo `readinessState`, porque el modo web no usa Redis). En `APP_MODE=worker` el servidor embebido sigue levantado pero solo sirve los endpoints de health (los controllers y el WebSocket no existen), para que Swarm pueda chequearlo.
 - **Liveness y hilos trabados.** La JVM no puede matar un hilo. Si una llamada al motor vence y su hilo ignora la interrupción, sigue ocupando un hilo del pool y un core. `StuckExecutionMonitor` lo cuenta como trabado si sigue corriendo `INGSIS_EXECUTION_STUCK_GRACE` después; con `INGSIS_EXECUTION_STUCK_THRESHOLD` (2) trabados publica `LivenessState.BROKEN` y `/actuator/health/liveness` responde 503, así el healthcheck de Swarm reinicia el contenedor. Si los hilos terminan, vuelve a `CORRECT`.
+- **Logs de negocio.** INFO con formato `<evento> clave=valor ...`; el agente de New Relic reenvía los logs de Logback con el MDC como atributos. Nunca se loguea código, tokens, reglas ni inputs/outputs. Claves MDC (siempre limpiadas en `finally`): `requestId`, `userId`, `snippetId`, `taskId`, `taskType`. No hay INFO por request HTTP (Snippets loguea el evento de negocio).
+
+  | Evento | Nivel | Campos | Dónde |
+  |---|---|---|---|
+  | `task.processed` | INFO | taskId, snippetId, type, status, durationMs, attempt | worker, por tarea terminada |
+  | `task.retry` | WARN | taskId, snippetId, type, attempt, maxAttempts, error | worker, intento fallido que se reintenta |
+  | `task.dead_lettered` | WARN | taskId, snippetId, type, reason, attempts, entryId, stream | worker, al enviar al dead letter |
+  | `run.session.started` | INFO | language, version | WebSocket, al aceptar `start` |
+  | `run.session.finished` | INFO | language, version, outcome (`finished`/`error`/`stopped`/`timeout`/`busy`), durationMs, inputsRequested | WebSocket, al cerrar la sesión |
+
+  `requestId` sale del header `X-Request-ID` (8-64 caracteres `[A-Za-z0-9._-]`; si no es válido se ignora) en HTTP y en el handshake del WebSocket (se guarda en los atributos de la sesión), y del campo `requestId` del `TaskEvent` en el worker. Mientras se procesa una tarea el MDC lleva `taskId`, `snippetId`, `taskType` y `requestId`.
 - `./gradlew check` corre ktlint, detekt, tests y la verificación de cobertura; es lo mismo que ejecuta CI.
 - Dependencia del motor: `com.github.TP1-2-INGSIS:printscript` desde GitHub Packages (ver README, sección 4.1).
