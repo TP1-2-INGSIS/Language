@@ -138,10 +138,30 @@ class RedisTaskWorkerLogsTest {
         assertEquals("WARN", event.level.toString())
         assertTrue(
             event.formattedMessage.startsWith(
-                "task.dead_lettered taskId=t1 snippetId=s1 type=FORMAT reason=\"Se agotaron los intentos (3)\" attempts=4",
+                "task.dead_lettered taskId=t1 snippetId=s1 type=FORMAT reason=max_attempts attempts=4",
             ),
             event.formattedMessage,
         )
         assertTrue(MDC.getCopyOfContextMap().isNullOrEmpty())
+    }
+
+    @Test
+    fun `no log at INFO or above carries the exception message or stack, only its class`() {
+        val secret = "println(\"secret-code\");"
+        Mockito.`when`(processor.process(Mockito.any(TaskEvent::class.java) ?: TaskEvent())).thenThrow(IllegalStateException(secret))
+
+        deliveries = 1
+        run(task())
+        deliveries = 3
+        run(task())
+
+        val loud = capture.events.filter { it.level.isGreaterOrEqual(ch.qos.logback.classic.Level.INFO) }
+        assertTrue(loud.isNotEmpty())
+        loud.forEach {
+            assertTrue(!it.formattedMessage.contains("secret-code"), it.formattedMessage)
+            assertEquals(null, it.throwableProxy)
+        }
+        val dead = loud.single { it.formattedMessage.startsWith("task.dead_lettered") }.formattedMessage
+        assertTrue(dead.contains("reason=attempts_failed") && dead.endsWith("error=IllegalStateException"), dead)
     }
 }

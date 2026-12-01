@@ -171,7 +171,8 @@ class RedisTaskWorker(
             try {
                 processMessage(msg)
             } catch (e: Exception) {
-                log.error("Failed to process message id '${msg.id}', it stays pending: ${e.message}", e)
+                log.error("message.failed entryId={} error={}", msg.id, e.javaClass.simpleName)
+                log.debug("Failed to process message id '${msg.id}': ${e.message}", e)
             }
         }
         return messages.size
@@ -183,7 +184,7 @@ class RedisTaskWorker(
         if (task == null) {
             val invalid = dataStr?.let { m_objectMapper.invalidTaskResult(it) }
             val attempts = streamOps.deliveryCount(m_tasksStream, m_consumerGroup, msg.id)
-            deadLetter(msg, "Tarea inválida: no se pudo interpretar el mensaje", attempts)
+            deadLetter(msg, "Tarea inválida: no se pudo interpretar el mensaje", attempts, logReason = "invalid_payload")
             if (invalid != null) publish(invalid)
             log.error("Discarding invalid message id '${msg.id}' (result published: ${invalid != null})")
             acknowledge(msg.id)
@@ -194,7 +195,21 @@ class RedisTaskWorker(
             LogContext.SNIPPET_ID to task.snippetId,
             LogContext.TASK_ID to task.taskId,
             LogContext.TASK_TYPE to task.type.name,
-        ) { processTask(msg, task) }
+        ) {
+            try {
+                processTask(msg, task)
+            } catch (e: Exception) {
+                // Not acknowledged: it stays pending and is delivered again. Logged here to carry the task MDC.
+                log.error(
+                    "task.error taskId={} snippetId={} type={} error={}",
+                    task.taskId,
+                    task.snippetId,
+                    task.type,
+                    e.javaClass.simpleName,
+                )
+                log.debug("Task '${task.taskId}' failed unexpectedly: ${e.message}", e)
+            }
+        }
     }
 
     private fun processTask(
@@ -233,10 +248,17 @@ class RedisTaskWorker(
                     e.javaClass.simpleName,
                 )
                 log.debug("Attempt $attempts/$m_maxAttempts of task '${task.taskId}' failed: ${e.message}", e)
-                throw e
+                return
             }
-            log.error("Task '${task.taskId}' failed after $attempts attempts: ${e.message}", e)
-            publishFailure(msg, task, attempts, "Falló tras $attempts intentos: ${e.message ?: e.javaClass.simpleName}")
+            log.debug("Task '${task.taskId}' failed after $attempts attempts: ${e.message}", e)
+            publishFailure(
+                msg,
+                task,
+                attempts,
+                "Falló tras $attempts intentos: ${e.message ?: e.javaClass.simpleName}",
+                logReason = "attempts_failed",
+                error = e.javaClass.simpleName,
+            )
         }
     }
 
@@ -245,8 +267,10 @@ class RedisTaskWorker(
         task: TaskEvent,
         attempts: Int,
         reason: String,
+        logReason: String = "max_attempts",
+        error: String? = null,
     ) {
-        deadLetter(msg, reason, attempts, task)
+        deadLetter(msg, reason, attempts, task, logReason, error)
         publish(
             TaskResultEvent(
                 taskId = task.taskId,
@@ -267,6 +291,8 @@ class RedisTaskWorker(
         reason: String,
         attempts: Int,
         task: TaskEvent? = null,
+        logReason: String = "max_attempts",
+        error: String? = null,
     ) {
         val fields =
             msg.value +
@@ -281,14 +307,15 @@ class RedisTaskWorker(
             XAddOptions.trim(TrimOptions.maxLen(DEAD_LETTER_MAX_LEN).approximate()),
         )
         log.warn(
-            "task.dead_lettered taskId={} snippetId={} type={} reason=\"{}\" attempts={} entryId={} stream={}",
+            "task.dead_lettered taskId={} snippetId={} type={} reason={} attempts={} entryId={} stream={}{}",
             task?.taskId.orEmpty(),
             task?.snippetId.orEmpty(),
             task?.type?.name.orEmpty(),
-            reason,
+            logReason,
             attempts,
             msg.id,
             m_deadLetterStream,
+            error?.let { " error=$it" }.orEmpty(),
         )
     }
 
